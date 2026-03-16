@@ -42,6 +42,13 @@ enum Commands {
         daily: bool,
         #[arg(long, help = "Weekly breakdown (last 12 weeks)")]
         weekly: bool,
+        #[arg(long, help = "Monthly breakdown (last 12 months)")]
+        monthly: bool,
+        #[arg(
+            long,
+            help = "Show all breakdowns (category, filter type, exec time, cumulative, project×tool)"
+        )]
+        all: bool,
         #[arg(long, help = "Filter by LLM tool (claude/gemini/codex)")]
         tool: Option<String>,
         #[arg(long, help = "Output format (json)")]
@@ -69,6 +76,8 @@ fn main() {
             history,
             daily,
             weekly,
+            monthly,
+            all,
             tool,
             format,
         } => {
@@ -77,9 +86,11 @@ fn main() {
             gain::run(
                 &db_path,
                 project,
-                history,
-                daily,
-                weekly,
+                history || all,
+                daily || all,
+                weekly || all,
+                monthly || all,
+                all,
                 tool,
                 format,
                 config.tracking.history_days,

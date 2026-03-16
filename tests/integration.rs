@@ -67,7 +67,11 @@ fn test_ls_runs() {
 #[test]
 fn test_gain_empty_or_summary() {
     let output = tpf_bin().arg("gain").output().expect("should run");
-    assert!(output.status.success());
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        panic!("gain failed.\nstdout: {}\nstderr: {}", stdout, stderr);
+    }
 }
 
 #[test]

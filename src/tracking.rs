@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS commands (
     exec_time_ms INTEGER DEFAULT 0,
     project_path TEXT DEFAULT '',
     llm_tool TEXT DEFAULT '',
+    llm_model TEXT DEFAULT '',
     filter_type TEXT DEFAULT 'rust'
 );
 CREATE INDEX IF NOT EXISTS idx_timestamp ON commands(timestamp);
@@ -37,6 +38,120 @@ CREATE TABLE IF NOT EXISTS parse_failures (
 pub struct Tracker {
     conn: Connection,
     history_days: u32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct QueryFilter {
+    pub tool: Option<String>,
+    pub project: Option<String>,
+}
+
+impl QueryFilter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_tool(mut self, tool: Option<String>) -> Self {
+        self.tool = tool;
+        self
+    }
+
+    pub fn with_project(mut self, project: Option<String>) -> Self {
+        self.project = project;
+        self
+    }
+
+    fn build_where(&self) -> (String, Vec<String>) {
+        let mut clauses = Vec::new();
+        let mut params = Vec::new();
+        if let Some(ref t) = self.tool {
+            params.push(t.clone());
+            clauses.push(format!("llm_tool = ?{}", params.len()));
+        }
+        if let Some(ref p) = self.project {
+            params.push(p.clone());
+            clauses.push(format!("project_path = ?{}", params.len()));
+        }
+        let where_str = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", clauses.join(" AND "))
+        };
+        (where_str, params)
+    }
+
+    fn to_sql_params(params: &[String]) -> Vec<&dyn rusqlite::ToSql> {
+        params.iter().map(|s| s as &dyn rusqlite::ToSql).collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tool.is_none() && self.project.is_none()
+    }
+}
+
+#[derive(Debug)]
+pub struct ToolSummary {
+    pub tool: String,
+    pub total_commands: usize,
+    pub total_saved_tokens: usize,
+    pub avg_savings_pct: f64,
+}
+
+#[derive(Debug)]
+pub struct ProjectSummary {
+    pub project: String,
+    pub total_commands: usize,
+    pub total_saved_tokens: usize,
+    pub avg_savings_pct: f64,
+}
+
+#[derive(Debug)]
+pub struct ModelSummary {
+    pub model: String,
+    pub total_commands: usize,
+    pub total_saved_tokens: usize,
+    pub avg_savings_pct: f64,
+}
+
+#[derive(Debug)]
+pub struct CategorySummary {
+    pub category: String,
+    pub total_commands: usize,
+    pub total_saved_tokens: usize,
+    pub avg_savings_pct: f64,
+}
+
+#[derive(Debug)]
+pub struct FilterTypeSummary {
+    pub filter_type: String,
+    pub total_commands: usize,
+    pub total_saved_tokens: usize,
+    pub avg_savings_pct: f64,
+}
+
+#[derive(Debug)]
+pub struct ExecTimeStats {
+    pub total_ms: u64,
+    pub avg_ms: f64,
+    pub min_ms: u64,
+    pub max_ms: u64,
+    pub p95_ms: u64,
+}
+
+#[derive(Debug)]
+pub struct ProjectToolEntry {
+    pub project: String,
+    pub tool: String,
+    pub total_commands: usize,
+    pub total_saved_tokens: usize,
+    pub avg_savings_pct: f64,
+}
+
+#[derive(Debug)]
+pub struct CumulativeEntry {
+    pub day: String,
+    pub daily_saved: usize,
+    pub cumulative_saved: usize,
 }
 
 #[derive(Debug)]
@@ -68,7 +183,9 @@ pub struct CommandRecord {
     pub savings_pct: f64,
     pub exec_time_ms: u64,
     pub llm_tool: String,
+    pub llm_model: String,
     pub filter_type: String,
+    pub project_path: String,
 }
 
 impl Tracker {
@@ -84,6 +201,11 @@ impl Tracker {
             .context("Failed to set WAL mode")?;
         conn.execute_batch(SCHEMA)
             .context("Failed to create schema")?;
+
+        // Migration: add llm_model column if missing (for DBs created before this field existed)
+        let _ = conn.execute_batch("ALTER TABLE commands ADD COLUMN llm_model TEXT DEFAULT ''");
+        let _ =
+            conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_llm_model ON commands(llm_model)");
 
         Ok(Self {
             conn,
@@ -108,12 +230,13 @@ impl Tracker {
         exec_time_ms: u64,
         project_path: &str,
         llm_tool: &str,
+        llm_model: &str,
         filter_type: &str,
     ) -> Result<()> {
         let timestamp = Utc::now().to_rfc3339();
         self.conn.execute(
-            "INSERT INTO commands (timestamp, original_cmd, tpf_cmd, input_tokens, output_tokens, saved_tokens, savings_pct, exec_time_ms, project_path, llm_tool, filter_type)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO commands (timestamp, original_cmd, tpf_cmd, input_tokens, output_tokens, saved_tokens, savings_pct, exec_time_ms, project_path, llm_tool, llm_model, filter_type)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 timestamp,
                 original_cmd,
@@ -125,6 +248,7 @@ impl Tracker {
                 exec_time_ms as i64,
                 project_path,
                 llm_tool,
+                llm_model,
                 filter_type,
             ],
         ).context("Failed to insert command record")?;
@@ -145,20 +269,16 @@ impl Tracker {
         Ok(())
     }
 
-    pub fn get_summary(&self, tool: Option<&str>) -> Result<GainSummary> {
-        let (query, tool_val);
-        let query_params: Vec<&dyn rusqlite::ToSql>;
-        if let Some(t) = tool {
-            query = "SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(saved_tokens),0) FROM commands WHERE llm_tool = ?1";
-            tool_val = t.to_string();
-            query_params = vec![&tool_val as &dyn rusqlite::ToSql];
-        } else {
-            query = "SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(saved_tokens),0) FROM commands";
-            query_params = vec![];
-        };
+    pub fn get_summary(&self, filter: &QueryFilter) -> Result<GainSummary> {
+        let (where_clause, param_vals) = filter.build_where();
+        let query = format!(
+            "SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(saved_tokens),0) FROM commands{}",
+            where_clause
+        );
+        let sql_params = QueryFilter::to_sql_params(&param_vals);
 
         let (total_commands, total_input, total_output, total_saved) =
-            self.conn.query_row(query, query_params.as_slice(), |row| {
+            self.conn.query_row(&query, sql_params.as_slice(), |row| {
                 Ok((
                     row.get::<_, i64>(0)? as usize,
                     row.get::<_, i64>(1)? as usize,
@@ -173,7 +293,7 @@ impl Tracker {
             0.0
         };
 
-        let top_commands = self.get_by_command(tool)?;
+        let top_commands = self.get_by_command(filter)?;
 
         Ok(GainSummary {
             total_commands,
@@ -185,14 +305,22 @@ impl Tracker {
         })
     }
 
-    pub fn get_recent(&self, limit: usize) -> Result<Vec<CommandRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT timestamp, original_cmd, tpf_cmd, input_tokens, output_tokens, saved_tokens, savings_pct, exec_time_ms, llm_tool, filter_type
-             FROM commands ORDER BY timestamp DESC LIMIT ?1",
-        )?;
+    pub fn get_recent(&self, limit: usize, filter: &QueryFilter) -> Result<Vec<CommandRecord>> {
+        let (where_clause, param_vals) = filter.build_where();
+        let mut sql_params = QueryFilter::to_sql_params(&param_vals);
+        let limit_val = limit as i64;
+        sql_params.push(&limit_val);
 
+        let query = format!(
+            "SELECT timestamp, original_cmd, tpf_cmd, input_tokens, output_tokens, saved_tokens, savings_pct, exec_time_ms, llm_tool, llm_model, filter_type, project_path
+             FROM commands{} ORDER BY timestamp DESC LIMIT ?{}",
+            where_clause,
+            sql_params.len()
+        );
+
+        let mut stmt = self.conn.prepare(&query)?;
         let records = stmt
-            .query_map(params![limit as i64], |row| {
+            .query_map(sql_params.as_slice(), |row| {
                 Ok(CommandRecord {
                     timestamp: row.get(0)?,
                     original_cmd: row.get(1)?,
@@ -203,7 +331,9 @@ impl Tracker {
                     savings_pct: row.get(6)?,
                     exec_time_ms: row.get::<_, i64>(7)? as u64,
                     llm_tool: row.get(8)?,
-                    filter_type: row.get(9)?,
+                    llm_model: row.get(9)?,
+                    filter_type: row.get(10)?,
+                    project_path: row.get(11)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -211,21 +341,17 @@ impl Tracker {
         Ok(records)
     }
 
-    pub fn get_by_command(&self, tool: Option<&str>) -> Result<Vec<CommandSavings>> {
-        let (query, tool_val);
-        let query_params: Vec<&dyn rusqlite::ToSql>;
-        if let Some(t) = tool {
-            query = "SELECT original_cmd, COUNT(*), SUM(saved_tokens), AVG(savings_pct) FROM commands WHERE llm_tool = ?1 GROUP BY original_cmd ORDER BY SUM(saved_tokens) DESC LIMIT 10";
-            tool_val = t.to_string();
-            query_params = vec![&tool_val as &dyn rusqlite::ToSql];
-        } else {
-            query = "SELECT original_cmd, COUNT(*), SUM(saved_tokens), AVG(savings_pct) FROM commands GROUP BY original_cmd ORDER BY SUM(saved_tokens) DESC LIMIT 10";
-            query_params = vec![];
-        };
+    pub fn get_by_command(&self, filter: &QueryFilter) -> Result<Vec<CommandSavings>> {
+        let (where_clause, param_vals) = filter.build_where();
+        let query = format!(
+            "SELECT original_cmd, COUNT(*), SUM(saved_tokens), AVG(savings_pct) FROM commands{} GROUP BY original_cmd ORDER BY SUM(saved_tokens) DESC LIMIT 10",
+            where_clause
+        );
+        let sql_params = QueryFilter::to_sql_params(&param_vals);
 
-        let mut stmt = self.conn.prepare(query)?;
+        let mut stmt = self.conn.prepare(&query)?;
         let records = stmt
-            .query_map(query_params.as_slice(), |row| {
+            .query_map(sql_params.as_slice(), |row| {
                 Ok(CommandSavings {
                     command: row.get(0)?,
                     count: row.get::<_, i64>(1)? as usize,
@@ -238,21 +364,17 @@ impl Tracker {
         Ok(records)
     }
 
-    pub fn get_by_day(&self, tool: Option<&str>) -> Result<Vec<(String, usize)>> {
-        let (query, tool_val);
-        let query_params: Vec<&dyn rusqlite::ToSql>;
-        if let Some(t) = tool {
-            query = "SELECT DATE(timestamp) as day, SUM(saved_tokens) FROM commands WHERE llm_tool = ?1 GROUP BY day ORDER BY day DESC LIMIT 30";
-            tool_val = t.to_string();
-            query_params = vec![&tool_val as &dyn rusqlite::ToSql];
-        } else {
-            query = "SELECT DATE(timestamp) as day, SUM(saved_tokens) FROM commands GROUP BY day ORDER BY day DESC LIMIT 30";
-            query_params = vec![];
-        };
+    pub fn get_by_day(&self, filter: &QueryFilter) -> Result<Vec<(String, usize)>> {
+        let (where_clause, param_vals) = filter.build_where();
+        let query = format!(
+            "SELECT DATE(timestamp) as day, SUM(saved_tokens) FROM commands{} GROUP BY day ORDER BY day DESC LIMIT 30",
+            where_clause
+        );
+        let sql_params = QueryFilter::to_sql_params(&param_vals);
 
-        let mut stmt = self.conn.prepare(query)?;
+        let mut stmt = self.conn.prepare(&query)?;
         let records = stmt
-            .query_map(query_params.as_slice(), |row| {
+            .query_map(sql_params.as_slice(), |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -260,26 +382,296 @@ impl Tracker {
         Ok(records)
     }
 
-    pub fn get_by_week(&self, tool: Option<&str>) -> Result<Vec<(String, usize)>> {
-        let (query, tool_val);
-        let query_params: Vec<&dyn rusqlite::ToSql>;
-        if let Some(t) = tool {
-            query = "SELECT strftime('%Y-W%W', timestamp) as week, SUM(saved_tokens) FROM commands WHERE llm_tool = ?1 GROUP BY week ORDER BY week DESC LIMIT 12";
-            tool_val = t.to_string();
-            query_params = vec![&tool_val as &dyn rusqlite::ToSql];
-        } else {
-            query = "SELECT strftime('%Y-W%W', timestamp) as week, SUM(saved_tokens) FROM commands GROUP BY week ORDER BY week DESC LIMIT 12";
-            query_params = vec![];
-        };
+    pub fn get_by_week(&self, filter: &QueryFilter) -> Result<Vec<(String, usize)>> {
+        let (where_clause, param_vals) = filter.build_where();
+        let query = format!(
+            "SELECT strftime('%Y-W%W', timestamp) as week, SUM(saved_tokens) FROM commands{} GROUP BY week ORDER BY week DESC LIMIT 12",
+            where_clause
+        );
+        let sql_params = QueryFilter::to_sql_params(&param_vals);
 
-        let mut stmt = self.conn.prepare(query)?;
+        let mut stmt = self.conn.prepare(&query)?;
         let records = stmt
-            .query_map(query_params.as_slice(), |row| {
+            .query_map(sql_params.as_slice(), |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(records)
+    }
+
+    pub fn get_by_tool(&self, filter: &QueryFilter) -> Result<Vec<ToolSummary>> {
+        let (where_clause, param_vals) = filter.build_where();
+        let query = format!(
+            "SELECT llm_tool, COUNT(*), SUM(saved_tokens), AVG(savings_pct) FROM commands{} WHERE llm_tool != '' GROUP BY llm_tool ORDER BY SUM(saved_tokens) DESC",
+            if where_clause.is_empty() { "" } else { &where_clause }
+        );
+        // Fix: if there's already a WHERE, need AND instead of WHERE
+        let query = if !where_clause.is_empty() {
+            format!(
+                "SELECT llm_tool, COUNT(*), SUM(saved_tokens), AVG(savings_pct) FROM commands{} AND llm_tool != '' GROUP BY llm_tool ORDER BY SUM(saved_tokens) DESC",
+                where_clause
+            )
+        } else {
+            query
+        };
+        let sql_params = QueryFilter::to_sql_params(&param_vals);
+
+        let mut stmt = self.conn.prepare(&query)?;
+        let records = stmt
+            .query_map(sql_params.as_slice(), |row| {
+                Ok(ToolSummary {
+                    tool: row.get(0)?,
+                    total_commands: row.get::<_, i64>(1)? as usize,
+                    total_saved_tokens: row.get::<_, i64>(2)? as usize,
+                    avg_savings_pct: row.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(records)
+    }
+
+    pub fn get_by_model(&self, filter: &QueryFilter) -> Result<Vec<ModelSummary>> {
+        let (where_clause, param_vals) = filter.build_where();
+        let query = if !where_clause.is_empty() {
+            format!(
+                "SELECT llm_model, COUNT(*), SUM(saved_tokens), AVG(savings_pct) FROM commands{} AND llm_model != '' GROUP BY llm_model ORDER BY SUM(saved_tokens) DESC",
+                where_clause
+            )
+        } else {
+            "SELECT llm_model, COUNT(*), SUM(saved_tokens), AVG(savings_pct) FROM commands WHERE llm_model != '' GROUP BY llm_model ORDER BY SUM(saved_tokens) DESC".to_string()
+        };
+        let sql_params = QueryFilter::to_sql_params(&param_vals);
+
+        let mut stmt = self.conn.prepare(&query)?;
+        let records = stmt
+            .query_map(sql_params.as_slice(), |row| {
+                Ok(ModelSummary {
+                    model: row.get(0)?,
+                    total_commands: row.get::<_, i64>(1)? as usize,
+                    total_saved_tokens: row.get::<_, i64>(2)? as usize,
+                    avg_savings_pct: row.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(records)
+    }
+
+    pub fn get_by_project(&self, filter: &QueryFilter) -> Result<Vec<ProjectSummary>> {
+        let (where_clause, param_vals) = filter.build_where();
+        let query = if !where_clause.is_empty() {
+            format!(
+                "SELECT project_path, COUNT(*), SUM(saved_tokens), AVG(savings_pct) FROM commands{} AND project_path != '' GROUP BY project_path ORDER BY SUM(saved_tokens) DESC LIMIT 10",
+                where_clause
+            )
+        } else {
+            "SELECT project_path, COUNT(*), SUM(saved_tokens), AVG(savings_pct) FROM commands WHERE project_path != '' GROUP BY project_path ORDER BY SUM(saved_tokens) DESC LIMIT 10".to_string()
+        };
+        let sql_params = QueryFilter::to_sql_params(&param_vals);
+
+        let mut stmt = self.conn.prepare(&query)?;
+        let records = stmt
+            .query_map(sql_params.as_slice(), |row| {
+                Ok(ProjectSummary {
+                    project: row.get(0)?,
+                    total_commands: row.get::<_, i64>(1)? as usize,
+                    total_saved_tokens: row.get::<_, i64>(2)? as usize,
+                    avg_savings_pct: row.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(records)
+    }
+
+    pub fn get_by_category(&self, filter: &QueryFilter) -> Result<Vec<CategorySummary>> {
+        // Derive category from the first word of original_cmd
+        // Use CASE to map commands to categories matching registry.rs
+        let (where_clause, param_vals) = filter.build_where();
+        let query = format!(
+            "SELECT \
+                CASE \
+                    WHEN original_cmd LIKE 'git %' THEN 'git' \
+                    WHEN original_cmd LIKE 'cargo %' THEN 'cargo' \
+                    WHEN original_cmd LIKE 'ls%' OR original_cmd LIKE 'eza%' OR original_cmd LIKE 'exa%' THEN 'ls' \
+                    WHEN original_cmd LIKE 'find %' THEN 'find' \
+                    WHEN original_cmd LIKE 'tree%' THEN 'tree' \
+                    ELSE 'other' \
+                END as category, \
+                COUNT(*), SUM(saved_tokens), AVG(savings_pct) \
+             FROM commands{} \
+             GROUP BY category ORDER BY SUM(saved_tokens) DESC",
+            where_clause
+        );
+        let sql_params = QueryFilter::to_sql_params(&param_vals);
+
+        let mut stmt = self.conn.prepare(&query)?;
+        let records = stmt
+            .query_map(sql_params.as_slice(), |row| {
+                Ok(CategorySummary {
+                    category: row.get(0)?,
+                    total_commands: row.get::<_, i64>(1)? as usize,
+                    total_saved_tokens: row.get::<_, i64>(2)? as usize,
+                    avg_savings_pct: row.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(records)
+    }
+
+    pub fn get_by_filter_type(&self, filter: &QueryFilter) -> Result<Vec<FilterTypeSummary>> {
+        let (where_clause, param_vals) = filter.build_where();
+        let query = format!(
+            "SELECT filter_type, COUNT(*), SUM(saved_tokens), AVG(savings_pct) FROM commands{} GROUP BY filter_type ORDER BY SUM(saved_tokens) DESC",
+            where_clause
+        );
+        let sql_params = QueryFilter::to_sql_params(&param_vals);
+
+        let mut stmt = self.conn.prepare(&query)?;
+        let records = stmt
+            .query_map(sql_params.as_slice(), |row| {
+                Ok(FilterTypeSummary {
+                    filter_type: row.get(0)?,
+                    total_commands: row.get::<_, i64>(1)? as usize,
+                    total_saved_tokens: row.get::<_, i64>(2)? as usize,
+                    avg_savings_pct: row.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(records)
+    }
+
+    pub fn get_exec_time_stats(&self, filter: &QueryFilter) -> Result<ExecTimeStats> {
+        let (where_clause, param_vals) = filter.build_where();
+        let query = format!(
+            "SELECT COALESCE(SUM(exec_time_ms),0), COALESCE(AVG(exec_time_ms),0), COALESCE(MIN(exec_time_ms),0), COALESCE(MAX(exec_time_ms),0) FROM commands{}",
+            where_clause
+        );
+        let sql_params = QueryFilter::to_sql_params(&param_vals);
+
+        let (total, avg, min, max) = self.conn.query_row(&query, sql_params.as_slice(), |row| {
+            Ok((
+                row.get::<_, i64>(0)? as u64,
+                row.get::<_, f64>(1)?,
+                row.get::<_, i64>(2)? as u64,
+                row.get::<_, i64>(3)? as u64,
+            ))
+        })?;
+
+        // p95: get the exec_time_ms at the 95th percentile position
+        let count_query = format!("SELECT COUNT(*) FROM commands{}", where_clause);
+        let count: i64 = self
+            .conn
+            .query_row(&count_query, sql_params.as_slice(), |row| row.get(0))?;
+
+        let p95 = if count > 0 {
+            let offset = ((count as f64) * 0.95).ceil() as i64 - 1;
+            let offset = offset.max(0);
+            let p95_query = format!(
+                "SELECT exec_time_ms FROM commands{} ORDER BY exec_time_ms ASC LIMIT 1 OFFSET ?{}",
+                where_clause,
+                param_vals.len() + 1
+            );
+            let mut p95_params = QueryFilter::to_sql_params(&param_vals);
+            p95_params.push(&offset);
+            self.conn
+                .query_row(&p95_query, p95_params.as_slice(), |row| {
+                    Ok(row.get::<_, i64>(0)? as u64)
+                })
+                .unwrap_or(max)
+        } else {
+            0
+        };
+
+        Ok(ExecTimeStats {
+            total_ms: total,
+            avg_ms: avg,
+            min_ms: min,
+            max_ms: max,
+            p95_ms: p95,
+        })
+    }
+
+    pub fn get_by_month(&self, filter: &QueryFilter) -> Result<Vec<(String, usize)>> {
+        let (where_clause, param_vals) = filter.build_where();
+        let query = format!(
+            "SELECT strftime('%Y-%m', timestamp) as month, SUM(saved_tokens) FROM commands{} GROUP BY month ORDER BY month DESC LIMIT 12",
+            where_clause
+        );
+        let sql_params = QueryFilter::to_sql_params(&param_vals);
+
+        let mut stmt = self.conn.prepare(&query)?;
+        let records = stmt
+            .query_map(sql_params.as_slice(), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(records)
+    }
+
+    pub fn get_project_tool_matrix(&self, filter: &QueryFilter) -> Result<Vec<ProjectToolEntry>> {
+        let (where_clause, param_vals) = filter.build_where();
+        let extra = if where_clause.is_empty() {
+            " WHERE project_path != '' AND llm_tool != ''"
+        } else {
+            " AND project_path != '' AND llm_tool != ''"
+        };
+        let query = format!(
+            "SELECT project_path, llm_tool, COUNT(*), SUM(saved_tokens), AVG(savings_pct) FROM commands{}{} GROUP BY project_path, llm_tool ORDER BY SUM(saved_tokens) DESC LIMIT 20",
+            where_clause, extra
+        );
+        let sql_params = QueryFilter::to_sql_params(&param_vals);
+
+        let mut stmt = self.conn.prepare(&query)?;
+        let records = stmt
+            .query_map(sql_params.as_slice(), |row| {
+                Ok(ProjectToolEntry {
+                    project: row.get(0)?,
+                    tool: row.get(1)?,
+                    total_commands: row.get::<_, i64>(2)? as usize,
+                    total_saved_tokens: row.get::<_, i64>(3)? as usize,
+                    avg_savings_pct: row.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(records)
+    }
+
+    pub fn get_cumulative(&self, filter: &QueryFilter) -> Result<Vec<CumulativeEntry>> {
+        let (where_clause, param_vals) = filter.build_where();
+        let query = format!(
+            "SELECT DATE(timestamp) as day, SUM(saved_tokens) as daily_saved FROM commands{} GROUP BY day ORDER BY day ASC LIMIT 90",
+            where_clause
+        );
+        let sql_params = QueryFilter::to_sql_params(&param_vals);
+
+        let mut stmt = self.conn.prepare(&query)?;
+        let daily: Vec<(String, usize)> = stmt
+            .query_map(sql_params.as_slice(), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut cumulative = 0usize;
+        let entries = daily
+            .into_iter()
+            .map(|(day, daily_saved)| {
+                cumulative += daily_saved;
+                CumulativeEntry {
+                    day,
+                    daily_saved,
+                    cumulative_saved: cumulative,
+                }
+            })
+            .collect();
+
+        Ok(entries)
     }
 }
 
@@ -315,6 +707,7 @@ impl TimedExecution {
         };
 
         let llm_tool = std::env::var("TPF_LLM_TOOL").unwrap_or_default();
+        let llm_model = std::env::var("TPF_LLM_MODEL").unwrap_or_default();
         let project_path = std::env::current_dir()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
@@ -332,6 +725,7 @@ impl TimedExecution {
                 elapsed_ms,
                 &project_path,
                 &llm_tool,
+                &llm_model,
                 filter_type,
             );
         }
@@ -373,15 +767,19 @@ mod tests {
                 40,
                 40.0,
                 50,
-                "/tmp",
+                "/tmp/project-a",
+                "",
                 "",
                 "stub",
             )
             .expect("should record");
-        let recent = tracker.get_recent(10).expect("should get recent");
+        let recent = tracker
+            .get_recent(10, &QueryFilter::new())
+            .expect("should get recent");
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].original_cmd, "git status");
         assert_eq!(recent[0].saved_tokens, 40);
+        assert_eq!(recent[0].project_path, "/tmp/project-a");
         std::fs::remove_file(&db_path).ok();
     }
 
@@ -400,6 +798,7 @@ mod tests {
                 50,
                 "/tmp",
                 "",
+                "",
                 "stub",
             )
             .expect("should record");
@@ -414,10 +813,13 @@ mod tests {
                 100,
                 "/tmp",
                 "",
+                "",
                 "stub",
             )
             .expect("should record");
-        let summary = tracker.get_summary(None).expect("should get summary");
+        let summary = tracker
+            .get_summary(&QueryFilter::new())
+            .expect("should get summary");
         assert_eq!(summary.total_commands, 2);
         assert_eq!(summary.total_saved_tokens, 160);
         std::fs::remove_file(&db_path).ok();
@@ -438,6 +840,7 @@ mod tests {
                 50,
                 "/tmp",
                 "claude",
+                "",
                 "stub",
             )
             .expect("should record");
@@ -452,14 +855,217 @@ mod tests {
                 100,
                 "/tmp",
                 "gemini",
+                "",
                 "stub",
             )
             .expect("should record");
-        let summary = tracker
-            .get_summary(Some("claude"))
-            .expect("should get summary");
+        let filter = QueryFilter::new().with_tool(Some("claude".to_string()));
+        let summary = tracker.get_summary(&filter).expect("should get summary");
         assert_eq!(summary.total_commands, 1);
         assert_eq!(summary.total_saved_tokens, 40);
+        std::fs::remove_file(&db_path).ok();
+    }
+
+    #[test]
+    fn test_get_summary_by_project() {
+        let db_path = temp_db();
+        let tracker = Tracker::new(&db_path).expect("should create tracker");
+        tracker
+            .record(
+                "git status",
+                "tpf git status",
+                100,
+                60,
+                40,
+                40.0,
+                50,
+                "/proj/a",
+                "claude",
+                "",
+                "stub",
+            )
+            .expect("should record");
+        tracker
+            .record(
+                "cargo test",
+                "tpf cargo test",
+                200,
+                80,
+                120,
+                60.0,
+                100,
+                "/proj/b",
+                "claude",
+                "",
+                "stub",
+            )
+            .expect("should record");
+        let filter = QueryFilter::new().with_project(Some("/proj/a".to_string()));
+        let summary = tracker.get_summary(&filter).expect("should get summary");
+        assert_eq!(summary.total_commands, 1);
+        assert_eq!(summary.total_saved_tokens, 40);
+        std::fs::remove_file(&db_path).ok();
+    }
+
+    #[test]
+    fn test_get_summary_by_tool_and_project() {
+        let db_path = temp_db();
+        let tracker = Tracker::new(&db_path).expect("should create tracker");
+        tracker
+            .record(
+                "git status",
+                "tpf git status",
+                100,
+                60,
+                40,
+                40.0,
+                50,
+                "/proj/a",
+                "claude",
+                "",
+                "stub",
+            )
+            .expect("should record");
+        tracker
+            .record(
+                "cargo test",
+                "tpf cargo test",
+                200,
+                80,
+                120,
+                60.0,
+                100,
+                "/proj/a",
+                "gemini",
+                "",
+                "stub",
+            )
+            .expect("should record");
+        tracker
+            .record(
+                "git diff",
+                "tpf git diff",
+                150,
+                50,
+                100,
+                66.7,
+                30,
+                "/proj/b",
+                "claude",
+                "",
+                "stub",
+            )
+            .expect("should record");
+        let filter = QueryFilter::new()
+            .with_tool(Some("claude".to_string()))
+            .with_project(Some("/proj/a".to_string()));
+        let summary = tracker.get_summary(&filter).expect("should get summary");
+        assert_eq!(summary.total_commands, 1);
+        assert_eq!(summary.total_saved_tokens, 40);
+        std::fs::remove_file(&db_path).ok();
+    }
+
+    #[test]
+    fn test_get_by_tool() {
+        let db_path = temp_db();
+        let tracker = Tracker::new(&db_path).expect("should create tracker");
+        tracker
+            .record(
+                "git status",
+                "tpf git status",
+                100,
+                60,
+                40,
+                40.0,
+                50,
+                "/tmp",
+                "claude",
+                "",
+                "stub",
+            )
+            .expect("should record");
+        tracker
+            .record(
+                "cargo test",
+                "tpf cargo test",
+                200,
+                80,
+                120,
+                60.0,
+                100,
+                "/tmp",
+                "gemini",
+                "",
+                "stub",
+            )
+            .expect("should record");
+        tracker
+            .record(
+                "git diff",
+                "tpf git diff",
+                150,
+                50,
+                100,
+                66.7,
+                30,
+                "/tmp",
+                "claude",
+                "",
+                "stub",
+            )
+            .expect("should record");
+        let tools = tracker
+            .get_by_tool(&QueryFilter::new())
+            .expect("should get by tool");
+        assert_eq!(tools.len(), 2);
+        // claude has more saved tokens (40+100=140) than gemini (120)
+        assert_eq!(tools[0].tool, "claude");
+        assert_eq!(tools[0].total_commands, 2);
+        assert_eq!(tools[0].total_saved_tokens, 140);
+        assert_eq!(tools[1].tool, "gemini");
+        std::fs::remove_file(&db_path).ok();
+    }
+
+    #[test]
+    fn test_get_by_project() {
+        let db_path = temp_db();
+        let tracker = Tracker::new(&db_path).expect("should create tracker");
+        tracker
+            .record(
+                "git status",
+                "tpf git status",
+                100,
+                60,
+                40,
+                40.0,
+                50,
+                "/proj/a",
+                "claude",
+                "",
+                "stub",
+            )
+            .expect("should record");
+        tracker
+            .record(
+                "cargo test",
+                "tpf cargo test",
+                200,
+                80,
+                120,
+                60.0,
+                100,
+                "/proj/b",
+                "gemini",
+                "",
+                "stub",
+            )
+            .expect("should record");
+        let projects = tracker
+            .get_by_project(&QueryFilter::new())
+            .expect("should get by project");
+        assert_eq!(projects.len(), 2);
+        assert_eq!(projects[0].project, "/proj/b"); // more saved tokens
+        assert_eq!(projects[0].total_saved_tokens, 120);
         std::fs::remove_file(&db_path).ok();
     }
 
@@ -468,7 +1074,7 @@ mod tests {
         let db_path = temp_db();
         let tracker = Tracker::new(&db_path)
             .expect("should create tracker")
-            .with_history_days(0); // 0 days = clean everything
+            .with_history_days(0);
         tracker
             .record(
                 "git status",
@@ -480,13 +1086,13 @@ mod tests {
                 50,
                 "/tmp",
                 "",
+                "",
                 "stub",
             )
             .expect("should record");
-        // The record was just inserted with current timestamp, then cleanup ran with 0-day window
-        // Since cleanup uses < (not <=), records at exact cutoff boundary may survive
-        // This test mainly verifies cleanup doesn't error
-        let recent = tracker.get_recent(10).expect("should get recent");
+        let recent = tracker
+            .get_recent(10, &QueryFilter::new())
+            .expect("should get recent");
         assert!(recent.len() <= 1);
         std::fs::remove_file(&db_path).ok();
     }
@@ -506,7 +1112,9 @@ mod tests {
             90,
         );
         let tracker = Tracker::new(&db_path).expect("should open tracker");
-        let recent = tracker.get_recent(10).expect("should get recent");
+        let recent = tracker
+            .get_recent(10, &QueryFilter::new())
+            .expect("should get recent");
         assert_eq!(recent.len(), 1);
         assert!(recent[0].exec_time_ms >= 10);
         std::fs::remove_file(&db_path).ok();
