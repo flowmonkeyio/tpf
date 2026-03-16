@@ -1,0 +1,41 @@
+   Compiling proc-macro2 v1.0.106
+   Compiling unicode-ident v1.0.24
+   Compiling quote v1.0.45
+   Compiling serde_core v1.0.228
+   Compiling serde v1.0.228
+   Compiling libc v0.2.183
+   Compiling cfg-if v1.0.4
+   Compiling memchr v2.8.0
+   Compiling regex-syntax v0.8.10
+   Compiling aho-corasick v1.1.4
+   Compiling regex-automata v0.4.14
+   Compiling regex v1.12.3
+   Compiling lazy_static v1.5.0
+   Compiling anyhow v1.0.102
+   Compiling tpf v0.1.0 (/Users/user/projects/tpf)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 12.34s
+     Running unittests src/main.rs (target/debug/deps/tpf-abc123)
+
+running 20 tests
+test utils::tests::test_strip_ansi_with_codes ... ok
+test utils::tests::test_strip_ansi_without_codes ... ok
+test utils::tests::test_strip_ansi_osc ... ok
+test utils::tests::test_truncate_short ... ok
+test utils::tests::test_truncate_exact ... ok
+test utils::tests::test_truncate_long ... ok
+test utils::tests::test_estimate_tokens_empty ... ok
+test utils::tests::test_estimate_tokens_multi ... ok
+test config::tests::test_default_values ... ok
+test config::tests::test_load_missing_file ... ok
+test config::tests::test_parse_valid_toml ... ok
+test registry::tests::test_classify_git ... ok
+test registry::tests::test_classify_cargo ... ok
+test registry::tests::test_classify_ls ... ok
+test registry::tests::test_classify_unknown ... ok
+test registry::tests::test_classify_ignored ... ok
+test registry::tests::test_rewrite_basic ... ok
+test registry::tests::test_rewrite_pipe ... ok
+test registry::tests::test_rewrite_compound ... ok
+test registry::tests::test_filter_git_strips_hints ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.45s

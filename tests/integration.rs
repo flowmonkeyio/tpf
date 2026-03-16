@@ -1,0 +1,87 @@
+use std::process::Command;
+
+fn tpf_bin() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tpf"));
+    // Use a temp DB so tests don't pollute user data
+    cmd.env(
+        "TPF_DB_PATH",
+        std::env::temp_dir().join("tpf_integration_test.db"),
+    );
+    cmd
+}
+
+#[test]
+fn test_version() {
+    let output = tpf_bin().arg("--version").output().expect("should run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("tpf"));
+}
+
+#[test]
+fn test_rewrite_git_status() {
+    let output = tpf_bin()
+        .args(["rewrite", "git", "status"])
+        .output()
+        .expect("should run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.trim(), "tpf git status");
+}
+
+#[test]
+fn test_rewrite_unsupported() {
+    let output = tpf_bin()
+        .args(["rewrite", "python", "x.py"])
+        .output()
+        .expect("should run");
+    assert!(!output.status.success());
+}
+
+#[test]
+fn test_rewrite_pipe_rejected() {
+    let output = tpf_bin()
+        .args(["rewrite", "git", "log", "|", "head"])
+        .output()
+        .expect("should run");
+    assert!(!output.status.success());
+}
+
+#[test]
+fn test_echo_passthrough() {
+    let output = tpf_bin()
+        .args(["echo", "hello"])
+        .output()
+        .expect("should run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("hello"));
+}
+
+#[test]
+fn test_ls_runs() {
+    let output = tpf_bin().arg("ls").output().expect("should run");
+    assert!(output.status.success());
+}
+
+#[test]
+fn test_gain_empty_or_summary() {
+    let output = tpf_bin().arg("gain").output().expect("should run");
+    assert!(output.status.success());
+}
+
+#[test]
+fn test_init_phase2() {
+    let output = tpf_bin().arg("init").output().expect("should run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Phase 2"));
+}
+
+#[test]
+fn test_uninstall_phase2() {
+    let output = tpf_bin().arg("uninstall").output().expect("should run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Phase 2"));
+}

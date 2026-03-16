@@ -1,0 +1,81 @@
+.
+├── Cargo.lock
+├── Cargo.toml
+├── CLAUDE.md
+├── DESIGN.md
+├── hooks
+│   ├── claude
+│   │   └── tpf-rewrite.sh
+│   ├── codex
+│   │   └── tpf-instructions.md
+│   ├── gemini
+│   │   └── tpf-gemini.sh
+│   └── shim
+│       └── template.sh
+├── src
+│   ├── config.rs
+│   ├── gain.rs
+│   ├── main.rs
+│   ├── registry.rs
+│   ├── rewrite.rs
+│   ├── tee.rs
+│   ├── tracking.rs
+│   └── utils.rs
+├── target
+│   ├── debug
+│   │   ├── build
+│   │   │   ├── libsqlite3-sys-abc123
+│   │   │   │   ├── invoked.timestamp
+│   │   │   │   ├── out
+│   │   │   │   │   ├── bindgen.rs
+│   │   │   │   │   └── sqlite3.o
+│   │   │   │   └── root-output
+│   │   │   ├── proc-macro2-def456
+│   │   │   │   ├── invoked.timestamp
+│   │   │   │   └── out
+│   │   │   │       └── version.rs
+│   │   │   └── serde-ghi789
+│   │   │       ├── invoked.timestamp
+│   │   │       └── out
+│   │   │           └── version.rs
+│   │   ├── deps
+│   │   │   ├── libanyhow-111111.rlib
+│   │   │   ├── libclap-222222.rlib
+│   │   │   ├── libregex-333333.rlib
+│   │   │   ├── libserde-444444.rlib
+│   │   │   ├── librusqlite-555555.rlib
+│   │   │   ├── liblazy_static-666666.rlib
+│   │   │   ├── libchrono-777777.rlib
+│   │   │   ├── libdirs-888888.rlib
+│   │   │   ├── libcolored-999999.rlib
+│   │   │   ├── libtoml-aaaaaa.rlib
+│   │   │   └── libserde_json-bbbbbb.rlib
+│   │   ├── examples
+│   │   ├── incremental
+│   │   │   └── tpf-abc123
+│   │   │       ├── s-abc-123-working
+│   │   │       │   ├── dep-graph.bin
+│   │   │       │   ├── query-cache.bin
+│   │   │       │   └── work-products.bin
+│   │   │       └── s-def-456-working
+│   │   │           ├── dep-graph.bin
+│   │   │           ├── query-cache.bin
+│   │   │           └── work-products.bin
+│   │   ├── tpf
+│   │   └── tpf.d
+│   └── release
+│       ├── build
+│       ├── deps
+│       ├── examples
+│       ├── incremental
+│       ├── tpf
+│       └── tpf.d
+└── tests
+    ├── fixtures
+    │   ├── cargo_test_raw.txt
+    │   ├── find_raw.txt
+    │   ├── git_status_raw.txt
+    │   └── tree_raw.txt
+    └── integration.rs
+
+28 directories, 52 files

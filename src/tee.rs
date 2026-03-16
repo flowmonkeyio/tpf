@@ -1,0 +1,164 @@
+use chrono::Local;
+use std::path::PathBuf;
+
+use crate::config::TeeConfig;
+
+pub fn tee_and_hint(
+    raw: &str,
+    command_slug: &str,
+    exit_code: i32,
+    config: &TeeConfig,
+) -> Option<String> {
+    // Check TPF_TEE=0 env var
+    if std::env::var("TPF_TEE").unwrap_or_default() == "0" {
+        return None;
+    }
+
+    // Check mode
+    match config.mode.as_str() {
+        "never" => return None,
+        "failures" if exit_code == 0 => return None,
+        "always" | "failures" => {}
+        _ => return None,
+    }
+
+    // Check minimum size
+    if raw.len() < config.min_size {
+        return None;
+    }
+
+    // Try to write tee file, silently return None on any error
+    write_tee_file(raw, command_slug, config)
+}
+
+fn write_tee_file(raw: &str, command_slug: &str, config: &TeeConfig) -> Option<String> {
+    let tee_dir = dirs::home_dir()?.join(".local/share/tpf/tee");
+    std::fs::create_dir_all(&tee_dir).ok()?;
+
+    let sanitized_slug: String = command_slug
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(50)
+        .collect();
+
+    let timestamp = Local::now().format("%Y%m%d_%H%M%S");
+    let filename = format!("{}_{}.log", timestamp, sanitized_slug);
+    let path = tee_dir.join(&filename);
+
+    // Truncate if exceeds max_file_size
+    let content = if raw.len() > config.max_file_size {
+        &raw[..config.max_file_size]
+    } else {
+        raw
+    };
+
+    std::fs::write(&path, content).ok()?;
+
+    // Rotate: keep only last max_files
+    rotate_tee_files(&tee_dir, config.max_files);
+
+    Some(format!("[full output: {}]", path.display()))
+}
+
+fn rotate_tee_files(tee_dir: &PathBuf, max_files: usize) {
+    if let Ok(entries) = std::fs::read_dir(tee_dir) {
+        let mut files: Vec<_> = entries
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "log"))
+            .collect();
+
+        if files.len() > max_files {
+            files.sort_by_key(|e| e.file_name());
+            let to_remove = files.len() - max_files;
+            for entry in files.iter().take(to_remove) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_config() -> TeeConfig {
+        TeeConfig {
+            mode: "failures".to_string(),
+            max_files: 20,
+            max_file_size: 1_048_576,
+            min_size: 500,
+        }
+    }
+
+    #[test]
+    fn test_disabled_via_env() {
+        let prev = std::env::var("TPF_TEE").ok();
+        std::env::set_var("TPF_TEE", "0");
+        let result = tee_and_hint("x".repeat(1000).as_str(), "test", 1, &test_config());
+        assert!(result.is_none());
+        std::env::remove_var("TPF_TEE");
+        if let Some(v) = prev {
+            std::env::set_var("TPF_TEE", v);
+        }
+    }
+
+    #[test]
+    fn test_never_mode() {
+        let config = TeeConfig {
+            mode: "never".to_string(),
+            ..test_config()
+        };
+        let result = tee_and_hint("x".repeat(1000).as_str(), "test", 1, &config);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_failures_only_success() {
+        let result = tee_and_hint("x".repeat(1000).as_str(), "test", 0, &test_config());
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_min_size_skip() {
+        let result = tee_and_hint("short", "test", 1, &test_config());
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_failures_with_failure() {
+        let prev_tee = std::env::var("TPF_TEE").ok();
+        std::env::remove_var("TPF_TEE");
+        let raw = "x".repeat(1000);
+        let result = tee_and_hint(&raw, "test_cmd", 1, &test_config());
+        assert!(result.is_some());
+        let hint = result.expect("should have hint");
+        assert!(hint.contains("[full output:"));
+        assert!(hint.contains("test_cmd"));
+        // Restore
+        if let Some(v) = prev_tee {
+            std::env::set_var("TPF_TEE", v);
+        }
+    }
+
+    #[test]
+    fn test_always_mode_success() {
+        let prev_tee = std::env::var("TPF_TEE").ok();
+        std::env::remove_var("TPF_TEE");
+        let config = TeeConfig {
+            mode: "always".to_string(),
+            ..test_config()
+        };
+        let raw = "x".repeat(1000);
+        let result = tee_and_hint(&raw, "always_test", 0, &config);
+        assert!(result.is_some());
+        if let Some(v) = prev_tee {
+            std::env::set_var("TPF_TEE", v);
+        }
+    }
+}
