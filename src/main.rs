@@ -1,5 +1,6 @@
 mod config;
 mod gain;
+mod learn;
 mod registry;
 mod rewrite;
 mod tee;
@@ -54,6 +55,8 @@ enum Commands {
         #[arg(long, help = "Output format (json)")]
         format: Option<String>,
     },
+    /// Review captured learn data (enable capture with TPF_LEARN=1)
+    Learn,
     /// Install TPF adapters for LLM tools [Phase 2]
     Init,
     /// Remove TPF adapters [Phase 2]
@@ -96,6 +99,7 @@ fn main() {
                 config.tracking.history_days,
             )
         }
+        Commands::Learn => learn::show(),
         Commands::Init => {
             println!("Coming in Phase 2. See DESIGN.md for planned features.");
             Ok(())
@@ -204,7 +208,12 @@ fn execute_filtered(args: Vec<OsString>, verbose: bool) -> Result<()> {
         );
     }
 
-    // 11. Track
+    // 11. Learn capture (if TPF_LEARN=1)
+    if learn::is_active() {
+        learn::capture(&full_cmd, &raw, &filtered, filter_type, exit_code);
+    }
+
+    // 12. Track
     let tpf_cmd = format!("tpf {}", full_cmd);
     timer.track(
         &db_path,
