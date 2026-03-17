@@ -81,11 +81,12 @@ pub fn rewrite_command(cmd: &str, excluded: &[String]) -> Option<String> {
         return None;
     }
 
-    // Strip env prefix
+    // Strip env prefix for classification, but preserve it for the rewrite
     let stripped = strip_env_prefix(trimmed);
     if stripped.is_empty() {
         return None;
     }
+    let prefix = &trimmed[..trimmed.len() - stripped.len()];
 
     let first_word = stripped.split_whitespace().next().unwrap_or("");
 
@@ -99,9 +100,15 @@ pub fn rewrite_command(cmd: &str, excluded: &[String]) -> Option<String> {
         return None;
     }
 
-    // Classify
+    // Classify on stripped command, but rewrite preserves the prefix
     match classify_command(stripped) {
-        Classification::Supported { .. } => Some(format!("tpf {}", stripped)),
+        Classification::Supported { .. } => {
+            if prefix.is_empty() {
+                Some(format!("tpf {}", stripped))
+            } else {
+                Some(format!("{}tpf {}", prefix, stripped))
+            }
+        }
         _ => None,
     }
 }
@@ -368,7 +375,7 @@ mod tests {
     fn test_rewrite_sudo() {
         assert_eq!(
             rewrite_command("sudo git status", &[]),
-            Some("tpf git status".to_string())
+            Some("sudo tpf git status".to_string())
         );
     }
 
@@ -376,7 +383,7 @@ mod tests {
     fn test_rewrite_env_prefix() {
         assert_eq!(
             rewrite_command("GIT_PAGER=cat git log", &[]),
-            Some("tpf git log".to_string())
+            Some("GIT_PAGER=cat tpf git log".to_string())
         );
     }
 

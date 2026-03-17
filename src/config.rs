@@ -100,7 +100,10 @@ impl Default for HooksConfig {
 
 impl Config {
     pub fn load() -> Result<Self> {
-        let config_path = Self::config_path();
+        let config_path = match Self::config_path() {
+            Some(p) => p,
+            None => return Ok(Config::default()),
+        };
         if config_path.exists() {
             let content = std::fs::read_to_string(&config_path)
                 .with_context(|| format!("Failed to read config: {}", config_path.display()))?;
@@ -123,16 +126,14 @@ impl Config {
         Self::default_db_path()
     }
 
-    fn config_path() -> PathBuf {
-        dirs::home_dir()
-            .expect("home directory should exist")
-            .join(".config/tpf/config.toml")
+    fn config_path() -> Option<PathBuf> {
+        Some(dirs::home_dir()?.join(".config/tpf/config.toml"))
     }
 
     fn default_db_path() -> PathBuf {
         dirs::home_dir()
-            .expect("home directory should exist")
-            .join(".local/share/tpf/tracking.db")
+            .map(|h| h.join(".local/share/tpf/tracking.db"))
+            .unwrap_or_else(|| PathBuf::from("/tmp/tpf/tracking.db"))
     }
 }
 

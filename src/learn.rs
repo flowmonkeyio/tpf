@@ -37,7 +37,14 @@ fn command_slug(cmd: &str) -> String {
 }
 
 pub fn is_active() -> bool {
-    std::env::var("TPF_LEARN").unwrap_or_default() == "1"
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WARNED: AtomicBool = AtomicBool::new(false);
+
+    let active = std::env::var("TPF_LEARN").unwrap_or_default() == "1";
+    if active && !WARNED.swap(true, Ordering::Relaxed) {
+        eprintln!("tpf: learn mode active — raw command output (which may include secrets) will be saved to ~/.local/share/tpf/learn/");
+    }
+    active
 }
 
 #[derive(Serialize, Deserialize)]
@@ -83,6 +90,12 @@ fn try_capture(
     let slug = command_slug(command);
     let cmd_dir = base.join(&slug);
     std::fs::create_dir_all(&cmd_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(&cmd_dir, std::fs::Permissions::from_mode(0o700));
+    }
 
     let input_tokens = estimate_tokens(raw);
     let output_tokens = estimate_tokens(filtered);
@@ -93,20 +106,36 @@ fn try_capture(
         0.0
     };
 
-    let ts = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
+    let ts = chrono::Local::now().format("%Y%m%d_%H%M%S_%3f").to_string();
     let raw_file = format!("{}_raw.txt", ts);
     let filtered_file = format!("{}_filtered.txt", ts);
 
-    // Write raw output
+    // Write raw output (truncate at 512KB on a safe UTF-8 boundary)
     let raw_content = if raw.len() > 512 * 1024 {
-        format!("{}... (truncated at 512KB)", &raw[..512 * 1024])
+        let mut end = 512 * 1024;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}... (truncated at 512KB)", &raw[..end])
     } else {
         raw.to_string()
     };
-    std::fs::write(cmd_dir.join(&raw_file), &raw_content)?;
+    let raw_path = cmd_dir.join(&raw_file);
+    std::fs::write(&raw_path, &raw_content)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&raw_path, std::fs::Permissions::from_mode(0o600));
+    }
 
     // Write filtered output
-    std::fs::write(cmd_dir.join(&filtered_file), filtered)?;
+    let filtered_path = cmd_dir.join(&filtered_file);
+    std::fs::write(&filtered_path, filtered)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&filtered_path, std::fs::Permissions::from_mode(0o600));
+    }
 
     // Load or create meta.json
     let meta_path = cmd_dir.join("meta.json");
@@ -133,15 +162,17 @@ fn try_capture(
         model: std::env::var("TPF_LLM_MODEL").unwrap_or_default(),
     });
 
-    // Write meta.json
-    let json = serde_json::to_string_pretty(&meta)?;
-    std::fs::write(&meta_path, json)?;
-
     // Rotate: keep only last MAX_RAW_FILES raw captures on disk
     rotate_raw_files(&cmd_dir, &mut meta);
-    // Re-write meta after rotation cleanup
+
+    // Write meta.json (once, after rotation)
     let json = serde_json::to_string_pretty(&meta)?;
-    std::fs::write(&meta_path, json)?;
+    std::fs::write(&meta_path, &json)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&meta_path, std::fs::Permissions::from_mode(0o600));
+    }
 
     eprintln!(
         "tpf: learn: {} → {}/{} ({} in, {} out, {:.1}%)",

@@ -153,14 +153,24 @@ fn execute_filtered(args: Vec<OsString>, verbose: bool) -> Result<()> {
     let (stdout, stderr, exit_code) = utils::execute_command(cmd_name, &cmd_args)
         .with_context(|| format!("Failed to execute: {}", full_cmd))?;
 
-    // 7. Combine output (stderr first)
-    let raw = if !stderr.is_empty() && !stdout.is_empty() {
+    // 7. Combine output (stderr first), cap at 5MB to prevent OOM
+    const MAX_OUTPUT_SIZE: usize = 5 * 1024 * 1024;
+    let mut raw = if !stderr.is_empty() && !stdout.is_empty() {
         format!("{}\n{}", stderr, stdout)
     } else if !stderr.is_empty() {
         stderr
     } else {
         stdout
     };
+    if raw.len() > MAX_OUTPUT_SIZE {
+        // Find a safe UTF-8 boundary
+        let mut end = MAX_OUTPUT_SIZE;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        raw.truncate(end);
+        raw.push_str("\n... (output truncated at 5MB by tpf)");
+    }
 
     // 8. Apply filter or passthrough
     let (filtered, filter_type) = match classification {
@@ -213,7 +223,13 @@ fn execute_filtered(args: Vec<OsString>, verbose: bool) -> Result<()> {
         learn::capture(&full_cmd, &raw, &filtered, filter_type, exit_code);
     }
 
-    // 12. Track
+    // 12. Track (if enabled in config)
+    if !config.tracking.enabled {
+        if exit_code != 0 {
+            std::process::exit(exit_code);
+        }
+        return Ok(());
+    }
     let tpf_cmd = format!("tpf {}", full_cmd);
     timer.track(
         &db_path,

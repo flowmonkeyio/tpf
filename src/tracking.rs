@@ -25,14 +25,6 @@ CREATE TABLE IF NOT EXISTS commands (
 CREATE INDEX IF NOT EXISTS idx_timestamp ON commands(timestamp);
 CREATE INDEX IF NOT EXISTS idx_project ON commands(project_path);
 CREATE INDEX IF NOT EXISTS idx_llm_tool ON commands(llm_tool);
-
-CREATE TABLE IF NOT EXISTS parse_failures (
-    id INTEGER PRIMARY KEY,
-    timestamp TEXT NOT NULL,
-    raw_command TEXT NOT NULL,
-    error_message TEXT NOT NULL,
-    fallback_succeeded INTEGER DEFAULT 0
-);
 "#;
 
 pub struct Tracker {
@@ -62,6 +54,11 @@ impl QueryFilter {
     }
 
     fn build_where(&self) -> (String, Vec<String>) {
+        self.build_where_with(&[])
+    }
+
+    /// Build WHERE clause with additional fixed conditions (e.g., "llm_tool != ''")
+    fn build_where_with(&self, extra: &[&str]) -> (String, Vec<String>) {
         let mut clauses = Vec::new();
         let mut params = Vec::new();
         if let Some(ref t) = self.tool {
@@ -71,6 +68,9 @@ impl QueryFilter {
         if let Some(ref p) = self.project {
             params.push(p.clone());
             clauses.push(format!("project_path = ?{}", params.len()));
+        }
+        for condition in extra {
+            clauses.push(condition.to_string());
         }
         let where_str = if clauses.is_empty() {
             String::new()
@@ -82,10 +82,6 @@ impl QueryFilter {
 
     fn to_sql_params(params: &[String]) -> Vec<&dyn rusqlite::ToSql> {
         params.iter().map(|s| s as &dyn rusqlite::ToSql).collect()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.tool.is_none() && self.project.is_none()
     }
 }
 
@@ -193,19 +189,40 @@ impl Tracker {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("Failed to create DB directory: {}", parent.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
         let conn = Connection::open(db_path)
             .with_context(|| format!("Failed to open database: {}", db_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600));
+        }
 
         conn.execute_batch("PRAGMA journal_mode=WAL;")
             .context("Failed to set WAL mode")?;
-        conn.execute_batch(SCHEMA)
-            .context("Failed to create schema")?;
 
-        // Migration: add llm_model column if missing (for DBs created before this field existed)
-        let _ = conn.execute_batch("ALTER TABLE commands ADD COLUMN llm_model TEXT DEFAULT ''");
-        let _ =
-            conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_llm_model ON commands(llm_model)");
+        // Schema versioning: only run migrations that haven't been applied
+        let version: i32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap_or(0);
+
+        if version < 1 {
+            conn.execute_batch(SCHEMA)
+                .context("Failed to create schema")?;
+            conn.pragma_update(None, "user_version", 1)?;
+        }
+        if version < 2 {
+            // Migration v2: add llm_model column
+            let _ = conn.execute_batch("ALTER TABLE commands ADD COLUMN llm_model TEXT DEFAULT ''");
+            let _ = conn
+                .execute_batch("CREATE INDEX IF NOT EXISTS idx_llm_model ON commands(llm_model)");
+            conn.pragma_update(None, "user_version", 2)?;
+        }
 
         Ok(Self {
             conn,
@@ -401,20 +418,11 @@ impl Tracker {
     }
 
     pub fn get_by_tool(&self, filter: &QueryFilter) -> Result<Vec<ToolSummary>> {
-        let (where_clause, param_vals) = filter.build_where();
+        let (where_clause, param_vals) = filter.build_where_with(&["llm_tool != ''"]);
         let query = format!(
-            "SELECT llm_tool, COUNT(*), SUM(saved_tokens), AVG(savings_pct) FROM commands{} WHERE llm_tool != '' GROUP BY llm_tool ORDER BY SUM(saved_tokens) DESC",
-            if where_clause.is_empty() { "" } else { &where_clause }
+            "SELECT llm_tool, COUNT(*), SUM(saved_tokens), AVG(savings_pct) FROM commands{} GROUP BY llm_tool ORDER BY SUM(saved_tokens) DESC",
+            where_clause
         );
-        // Fix: if there's already a WHERE, need AND instead of WHERE
-        let query = if !where_clause.is_empty() {
-            format!(
-                "SELECT llm_tool, COUNT(*), SUM(saved_tokens), AVG(savings_pct) FROM commands{} AND llm_tool != '' GROUP BY llm_tool ORDER BY SUM(saved_tokens) DESC",
-                where_clause
-            )
-        } else {
-            query
-        };
         let sql_params = QueryFilter::to_sql_params(&param_vals);
 
         let mut stmt = self.conn.prepare(&query)?;
@@ -433,15 +441,11 @@ impl Tracker {
     }
 
     pub fn get_by_model(&self, filter: &QueryFilter) -> Result<Vec<ModelSummary>> {
-        let (where_clause, param_vals) = filter.build_where();
-        let query = if !where_clause.is_empty() {
-            format!(
-                "SELECT llm_model, COUNT(*), SUM(saved_tokens), AVG(savings_pct) FROM commands{} AND llm_model != '' GROUP BY llm_model ORDER BY SUM(saved_tokens) DESC",
-                where_clause
-            )
-        } else {
-            "SELECT llm_model, COUNT(*), SUM(saved_tokens), AVG(savings_pct) FROM commands WHERE llm_model != '' GROUP BY llm_model ORDER BY SUM(saved_tokens) DESC".to_string()
-        };
+        let (where_clause, param_vals) = filter.build_where_with(&["llm_model != ''"]);
+        let query = format!(
+            "SELECT llm_model, COUNT(*), SUM(saved_tokens), AVG(savings_pct) FROM commands{} GROUP BY llm_model ORDER BY SUM(saved_tokens) DESC",
+            where_clause
+        );
         let sql_params = QueryFilter::to_sql_params(&param_vals);
 
         let mut stmt = self.conn.prepare(&query)?;
@@ -460,15 +464,11 @@ impl Tracker {
     }
 
     pub fn get_by_project(&self, filter: &QueryFilter) -> Result<Vec<ProjectSummary>> {
-        let (where_clause, param_vals) = filter.build_where();
-        let query = if !where_clause.is_empty() {
-            format!(
-                "SELECT project_path, COUNT(*), SUM(saved_tokens), AVG(savings_pct) FROM commands{} AND project_path != '' GROUP BY project_path ORDER BY SUM(saved_tokens) DESC LIMIT 10",
-                where_clause
-            )
-        } else {
-            "SELECT project_path, COUNT(*), SUM(saved_tokens), AVG(savings_pct) FROM commands WHERE project_path != '' GROUP BY project_path ORDER BY SUM(saved_tokens) DESC LIMIT 10".to_string()
-        };
+        let (where_clause, param_vals) = filter.build_where_with(&["project_path != ''"]);
+        let query = format!(
+            "SELECT project_path, COUNT(*), SUM(saved_tokens), AVG(savings_pct) FROM commands{} GROUP BY project_path ORDER BY SUM(saved_tokens) DESC LIMIT 10",
+            where_clause
+        );
         let sql_params = QueryFilter::to_sql_params(&param_vals);
 
         let mut stmt = self.conn.prepare(&query)?;
@@ -615,15 +615,11 @@ impl Tracker {
     }
 
     pub fn get_project_tool_matrix(&self, filter: &QueryFilter) -> Result<Vec<ProjectToolEntry>> {
-        let (where_clause, param_vals) = filter.build_where();
-        let extra = if where_clause.is_empty() {
-            " WHERE project_path != '' AND llm_tool != ''"
-        } else {
-            " AND project_path != '' AND llm_tool != ''"
-        };
+        let (where_clause, param_vals) =
+            filter.build_where_with(&["project_path != ''", "llm_tool != ''"]);
         let query = format!(
-            "SELECT project_path, llm_tool, COUNT(*), SUM(saved_tokens), AVG(savings_pct) FROM commands{}{} GROUP BY project_path, llm_tool ORDER BY SUM(saved_tokens) DESC LIMIT 20",
-            where_clause, extra
+            "SELECT project_path, llm_tool, COUNT(*), SUM(saved_tokens), AVG(savings_pct) FROM commands{} GROUP BY project_path, llm_tool ORDER BY SUM(saved_tokens) DESC LIMIT 20",
+            where_clause
         );
         let sql_params = QueryFilter::to_sql_params(&param_vals);
 

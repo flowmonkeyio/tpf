@@ -242,7 +242,7 @@ pub fn run(
                 };
                 println!(
                     "  {} {:30} {:>8} saved  {}{}",
-                    &r.timestamp[..19],
+                    r.timestamp.get(..19).unwrap_or(&r.timestamp),
                     truncate_cmd(&r.original_cmd, 30),
                     format_number(r.saved_tokens),
                     colorize_pct(r.savings_pct),
@@ -308,6 +308,7 @@ fn print_json(
     let projects = tracker.get_by_project(filter)?;
 
     let mut data = serde_json::json!({
+        "version": 1,
         "total_commands": summary.total_commands,
         "total_input_tokens": summary.total_input_tokens,
         "total_output_tokens": summary.total_output_tokens,
@@ -478,7 +479,14 @@ fn truncate_cmd(cmd: &str, max: usize) -> String {
     if cmd.len() <= max {
         cmd.to_string()
     } else {
-        format!("{}...", &cmd[..max - 3])
+        let target = max.saturating_sub(3);
+        let boundary = cmd
+            .char_indices()
+            .take_while(|(i, _)| *i <= target)
+            .last()
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        format!("{}...", &cmd[..boundary])
     }
 }
 

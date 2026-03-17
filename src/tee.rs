@@ -34,6 +34,11 @@ pub fn tee_and_hint(
 fn write_tee_file(raw: &str, command_slug: &str, config: &TeeConfig) -> Option<String> {
     let tee_dir = dirs::home_dir()?.join(".local/share/tpf/tee");
     std::fs::create_dir_all(&tee_dir).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tee_dir, std::fs::Permissions::from_mode(0o700));
+    }
 
     let sanitized_slug: String = command_slug
         .chars()
@@ -51,14 +56,23 @@ fn write_tee_file(raw: &str, command_slug: &str, config: &TeeConfig) -> Option<S
     let filename = format!("{}_{}.log", timestamp, sanitized_slug);
     let path = tee_dir.join(&filename);
 
-    // Truncate if exceeds max_file_size
+    // Truncate if exceeds max_file_size (safe UTF-8 boundary)
     let content = if raw.len() > config.max_file_size {
-        &raw[..config.max_file_size]
+        let mut end = config.max_file_size;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        &raw[..end]
     } else {
         raw
     };
 
     std::fs::write(&path, content).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
 
     // Rotate: keep only last max_files
     rotate_tee_files(&tee_dir, config.max_files);
