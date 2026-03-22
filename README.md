@@ -18,19 +18,18 @@ The harder problem: every project is different. A monorepo's test output looks n
 ## What tpf Does
 
 ```
-                        ┌──────────────────────────────────┐
-  LLM runs              │             tpf                  │          LLM receives
-  "cargo test"           │                                  │          clean signal
-  ────────────────────► │  ┌────────┐  ┌───────┐  ┌─────┐ │ ───────────────────►
-                        │  │ filter │  │ track │  │learn│ │
-  6,301 bytes            │  │        │  │       │  │     │ │          148 bytes
-  151 lines              │  │ TOML   │  │ stats │  │ AI  │ │          3 lines
-  1,576 tokens           │  │recipes │  │per-cmd│  │ready│ │          37 tokens
-                        │  └────────┘  └───────┘  └─────┘ │
-                        └──────────────────────────────────┘          97.6% saved
-                              ▲                       │
-                              │   learns & improves   │
-                              └───────────────────────┘
+                          +-------------------------------------+
+  LLM runs                |                 tpf                 |   LLM receives
+  rg "error|failed"       |                                     |   clean signal
+  in 500K-line log        |  +-------+   +-------+   +-------+  |
+  ----------------------> |  |filter |   | track |   | learn |  | ----------------->
+                          |  |recipes|   |per-cmd|   |  AI   |  |
+  5.2 MB raw              |  +-------+   +-------+   +-------+  |   30 KB signal
+  1.3M tokens             |                                     |   7.5K tokens
+                          +------------------+------------------+
+                          |                  |                     99.4% saved
+                          |  learns & improves
+                          +------------------+
 ```
 
 tpf sits between the LLM tool and the shell. It filters noise, tracks savings per command and project, and captures output for AI-assisted filter generation. The more you use it, the better it gets.
