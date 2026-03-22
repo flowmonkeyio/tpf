@@ -316,9 +316,10 @@ fn process_output(
 ) -> Result<()> {
     let project_path = utils::resolve_project_root();
 
-    // When piped (TPF_PIPE), the agent already shaped the output — skip recipe filtering
+    // When piped, the agent already shaped the output — skip recipe filtering,
+    // but still strip ANSI codes (invisible bytes that waste tokens)
     let (filtered, filter_type) = if result.piped {
-        (result.raw.clone(), "piped".to_string())
+        (utils::strip_ansi(&result.raw), "piped".to_string())
     } else {
         filter::registry::filter_output(
             &result.classify_cmd,
