@@ -73,13 +73,13 @@ From 5 days of production use across a TypeScript/Go monorepo — 12,782 command
 
 ### Production log debugging: 98.6% savings
 
-The biggest win was production incident investigation. Agents used `rg` to search `.debug/*.jsonl` log files (500K+ lines each) — pattern matching across error codes, operation names, and status fields.
+The biggest win was production incident investigation. Agents used `rg` to search large JSONL log files (500K+ lines each) — pattern matching across error codes, operation names, and status fields.
 
 | Scenario | Commands | Input Tokens | Saved | Savings |
 |----------|--------:|-------------:|------:|--------:|
-| Log search (`rg` on debug logs) | 44 | 12.9M | 12.7M | **98.6%** |
+| Log search (`rg` on production logs) | 44 | 12.9M | 12.7M | **98.6%** |
 
-A single `rg` across a production log file hits the 5MB output cap — 1.3M tokens dumped into context. tpf's recipe truncates to the matched lines only. Over a 2-day investigation, that's **12.7M tokens saved** from log searches alone.
+A single `rg` across a large log file hits the 5MB output cap — 1.3M tokens dumped into context. tpf's recipe truncates to the matched lines only. Over a 2-day investigation, that's **12.7M tokens saved** from log searches alone.
 
 ### What the data shows
 
