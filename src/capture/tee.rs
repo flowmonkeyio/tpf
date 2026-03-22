@@ -106,6 +106,10 @@ fn rotate_tee_files(tee_dir: &PathBuf, max_files: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    // Serialize tests that touch TPF_TEE env var to prevent parallel races
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn test_config() -> TeeConfig {
         TeeConfig {
@@ -118,6 +122,7 @@ mod tests {
 
     #[test]
     fn test_disabled_via_env() {
+        let _lock = ENV_LOCK.lock().unwrap();
         let prev = std::env::var("TPF_TEE").ok();
         std::env::set_var("TPF_TEE", "0");
         let result = tee_and_hint("x".repeat(1000).as_str(), "test", 1, &test_config());
@@ -152,6 +157,7 @@ mod tests {
 
     #[test]
     fn test_failures_with_failure() {
+        let _lock = ENV_LOCK.lock().unwrap();
         let prev_tee = std::env::var("TPF_TEE").ok();
         std::env::remove_var("TPF_TEE");
         let raw = "x".repeat(1000);
@@ -160,7 +166,6 @@ mod tests {
         let hint = result.expect("should have hint");
         assert!(hint.contains("[full output:"));
         assert!(hint.contains("test_cmd"));
-        // Restore
         if let Some(v) = prev_tee {
             std::env::set_var("TPF_TEE", v);
         }
@@ -168,6 +173,7 @@ mod tests {
 
     #[test]
     fn test_always_mode_success() {
+        let _lock = ENV_LOCK.lock().unwrap();
         let prev_tee = std::env::var("TPF_TEE").ok();
         std::env::remove_var("TPF_TEE");
         let config = TeeConfig {

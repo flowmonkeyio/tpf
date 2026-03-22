@@ -518,6 +518,8 @@ fn execute_shell_pipeline(args: Vec<String>, verbose: bool) -> Result<()> {
         .map(|c| if c.is_alphanumeric() { c } else { '_' })
         .collect();
 
+    let has_pipe = classify_cmd != full_cmd;
+
     let result = ExecutionResult {
         tpf_cmd: format!("tpf exec {}", utils::shell_quote(&full_cmd)),
         classify_cmd,
@@ -525,7 +527,7 @@ fn execute_shell_pipeline(args: Vec<String>, verbose: bool) -> Result<()> {
         raw: combine_output(stdout, stderr),
         exit_code,
         slug,
-        piped: true, // exec runs a full pipeline — skip recipe filtering
+        piped: has_pipe,
     };
 
     process_output(result, timer, &config, &recipe_book, verbose)
