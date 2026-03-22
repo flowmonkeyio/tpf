@@ -45,6 +45,39 @@ tpf analyze --ai --project my-api    # AI examines your command history
 
 Works with **Claude Code**, **Gemini CLI**, and **Codex** — same binary, same filters, same analytics. Switch tools without losing your data.
 
+## Real-World Results
+
+From 5 days of production use across a TypeScript/Go monorepo — 12,782 commands tracked across Claude Code and Codex agents:
+
+**Overall: 21M tokens saved out of 42.6M total (49.4%)**
+
+### Top Commands by Savings
+
+| Command | Runs | Input Tokens | Saved | Savings |
+|---------|-----:|-------------:|------:|--------:|
+| `rg` (log search) | 2,218 | 19.7M | 17.5M | **89.2%** |
+| `git diff` | 208 | 1.3M | 1.2M | **91.7%** |
+| `env` (config dump) | 40 | 1.2M | 1.2M | **98.1%** |
+| `go test` | 76 | 915K | 889K | **97.1%** |
+| `tsc` (typecheck) | 2 | 42K | 41K | **96.3%** |
+| `git show` | 13 | 42K | 36K | **87.0%** |
+| `git status` | 75 | 115K | 68K | **59.3%** |
+| `jest` | 35 | 73K | 40K | **54.0%** |
+
+### By LLM Tool
+
+| Tool | Commands | Input Tokens | Saved | Savings |
+|------|-------:|-------------:|------:|--------:|
+| Codex | 10,028 | 28.5M | 9.8M | **34.3%** |
+| Claude Code | 305 | 268K | 48K | **17.9%** |
+
+### What the data shows
+
+- **`rg` is the biggest win.** AI agents grep large log files and codebases constantly. Without filtering, a single `rg` across a 500K-line log dumps 5MB into context. tpf's recipe caps it to the relevant matches.
+- **`git diff` saves 92%.** Agents run diffs across many files — most of the output is unchanged context lines the LLM doesn't need.
+- **`go test` saves 97%.** Hundreds of `Compiling`/`Running` lines stripped to just pass/fail summaries.
+- **Commands without recipes still get tracked.** `sed`, `nl`, `awk` show 0% savings — they're passthrough today. Each is a recipe opportunity the AI analyzer can target.
+
 ## Install
 
 ```sh
