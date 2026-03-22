@@ -1,8 +1,8 @@
 # tpf
 
-**Token Proxy Filter** — a tool-agnostic CLI proxy that minimizes LLM token consumption by filtering command output. 60-90% savings on common dev commands.
+**Token Proxy Filter** — an AI-native CLI proxy that learns your project's command patterns and cuts LLM token waste by 60-99%.
 
-Works with **Claude Code**, **Gemini CLI**, and **Codex** — all from one binary.
+Tool-agnostic. Per-project. Self-improving.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
@@ -11,25 +11,40 @@ Works with **Claude Code**, **Gemini CLI**, and **Codex** — all from one binar
 
 ## The Problem
 
-Every time an AI coding assistant runs `git diff`, `cargo test`, or `rg`, the **full raw output** goes into the context window. Most of it is noise — ANSI codes, progress bars, hint lines, `Compiling crate v0.1.0` repeated 60 times.
+Every time an AI coding assistant runs `git diff`, `cargo test`, or `rg`, the **full raw output** gets stuffed into the context window. Most of it is noise — ANSI codes, progress bars, compile lines, verbose logs. You're burning tokens (and money) on output the LLM doesn't need.
 
-You're burning tokens (and money) on output the LLM doesn't need.
+The harder problem: every project is different. A monorepo's test output looks nothing like a microservice's. Static filters can't keep up.
 
 ## What tpf Does
 
 ```
-  LLM asks to run                            LLM receives
-  "cargo test"          ┌─────────┐          filtered output
-  ───────────────────►  │   tpf   │  ───────────────────►
-                        │         │
-  6,301 bytes raw       │ filter  │          148 bytes signal
-  151 lines             │ track   │          3 lines
-  1,576 tokens          │ learn   │          37 tokens
-                        └─────────┘
-                                             97.6% saved
+                        ┌──────────────────────────────────┐
+  LLM runs              │             tpf                  │          LLM receives
+  "cargo test"           │                                  │          clean signal
+  ────────────────────► │  ┌────────┐  ┌───────┐  ┌─────┐ │ ───────────────────►
+                        │  │ filter │  │ track │  │learn│ │
+  6,301 bytes            │  │        │  │       │  │     │ │          148 bytes
+  151 lines              │  │ TOML   │  │ stats │  │ AI  │ │          3 lines
+  1,576 tokens           │  │recipes │  │per-cmd│  │ready│ │          37 tokens
+                        │  └────────┘  └───────┘  └─────┘ │
+                        └──────────────────────────────────┘          97.6% saved
+                              ▲                       │
+                              │   learns & improves   │
+                              └───────────────────────┘
 ```
 
-tpf sits between the LLM tool and the shell. It runs the real command, filters the noise, tracks the savings, and returns only what matters.
+tpf sits between the LLM tool and the shell. It filters noise, tracks savings per command and project, and captures output for AI-assisted filter generation. The more you use it, the better it gets.
+
+### Not a hardcoded solution
+
+tpf ships with built-in filters for common commands (git, cargo, ls, find, tree), but the real power is **TOML recipes** — project-specific filters you create or let AI generate. Each project gets its own recipes, tuned to its output patterns.
+
+```
+tpf analyze --ai --project my-api    # AI examines your command history
+                                      # and generates optimized filters
+```
+
+Works with **Claude Code**, **Gemini CLI**, and **Codex** — same binary, same filters, same analytics. Switch tools without losing your data.
 
 ## Install
 
