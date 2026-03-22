@@ -167,7 +167,9 @@ Any command not matched by a recipe or built-in filter runs as passthrough — t
 
 ## AI-Assisted Recipe Generation
 
-tpf can analyze your command history and generate recipes using Claude:
+tpf can analyze your command history and generate recipes using Claude.
+
+> **Requires [Claude Code](https://docs.anthropic.com/claude-code) installed locally.** The `tpf analyze --ai` command invokes the `claude` CLI to generate recipes. Without it, you can still write recipes manually or use `tpf analyze` (no `--ai`) to identify high-waste commands.
 
 ```sh
 # Enable learn mode to capture samples
@@ -180,19 +182,21 @@ tpf git log --oneline -20
 # Analyze opportunities (which commands waste the most tokens)
 tpf analyze
 
-# Generate recipes with AI
-tpf analyze --ai
-
-# Generate and save recipes
+# Generate recipes with AI (batch mode — prints recipe to stdout)
 tpf analyze --ai --save
+
+# Interactive mode — opens a Claude chat session to iterate on recipes
+tpf analyze --ai
 
 # Target a specific command or project
 tpf analyze --ai --cmd "cargo test" --project my-api
 
-# Test recipes against captured samples
+# Test recipes against captured samples (no AI needed)
 tpf analyze --dry-run "cargo test"
 tpf analyze --dry-run "cargo test" --project my-api
 ```
+
+In interactive mode (`--ai` without `--save`), Claude launches as a chat session with your command data pre-loaded. You can iterate on the recipe, and Claude saves it via `tpf recipe-install` when you're satisfied.
 
 ## Analytics Dashboard
 
