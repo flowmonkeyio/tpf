@@ -1,3 +1,6 @@
+//! Shared utility functions: ANSI stripping, token estimation, command execution,
+//! shell quoting, pipeline pattern extraction, and project root resolution.
+
 use anyhow::{Context, Result};
 use lazy_static::lazy_static;
 use regex::Regex;
@@ -6,6 +9,8 @@ use std::process::Command;
 lazy_static! {
     static ref ANSI_RE: Regex =
         Regex::new(r"\x1b\[[0-9;]*[a-zA-Z]|\x1b\].*?\x07").expect("valid ANSI regex");
+    static ref PATTERN_ENV_PREFIX_RE: Regex =
+        Regex::new(r"^(?:sudo\s+|[A-Z_][A-Z0-9_]*=[^\s]*\s+)*").expect("valid env prefix regex");
 }
 
 pub fn strip_ansi(text: &str) -> String {
@@ -47,6 +52,175 @@ pub fn estimate_tokens(text: &str) -> usize {
         return 0;
     }
     (text.len() + 3) / 4
+}
+
+/// Resolve the current project root (git root, falling back to cwd).
+pub fn resolve_project_root() -> String {
+    if let Ok(output) = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .stderr(std::process::Stdio::null())
+        .output()
+    {
+        if output.status.success() {
+            let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !root.is_empty() {
+                return root;
+            }
+        }
+    }
+    std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Resolve git root for an arbitrary path. Returns None if path doesn't exist or isn't in a repo.
+pub fn resolve_git_root_for_path(path: &str) -> Option<String> {
+    let p = std::path::Path::new(path);
+    if !p.is_dir() {
+        return None;
+    }
+    let output = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(path)
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if output.status.success() {
+        let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !root.is_empty() {
+            return Some(root);
+        }
+    }
+    None
+}
+
+/// Shell-escape a string by wrapping in single quotes, escaping internal `'` as `'\''`.
+pub fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Quote-aware extraction of text before the first unquoted `|`, trimmed.
+/// Returns the full string (trimmed) if no unquoted pipe found.
+pub fn extract_first_pipe_segment(cmd: &str) -> &str {
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let bytes = cmd.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        let c = bytes[i];
+        if c == b'\'' && !in_double_quote {
+            in_single_quote = !in_single_quote;
+        } else if c == b'"' && !in_single_quote {
+            in_double_quote = !in_double_quote;
+        } else if !in_single_quote && !in_double_quote && c == b'|' {
+            if i + 1 < len && bytes[i + 1] == b'|' {
+                i += 2;
+                continue;
+            }
+            return cmd[..i].trim();
+        }
+        i += 1;
+    }
+    cmd.trim()
+}
+
+/// Tools with subcommands — base pattern keeps first two words.
+const PATTERN_SUBCOMMAND_TOOLS: &[&str] = &[
+    "git",
+    "cargo",
+    "docker",
+    "kubectl",
+    "npm",
+    "yarn",
+    "pnpm",
+    "go",
+    "pip",
+    "terraform",
+    "helm",
+    "make",
+    "cmake",
+    "systemctl",
+    "brew",
+];
+
+/// Normalize a binary name by stripping directory path components.
+fn normalize_binary_name(name: &str) -> &str {
+    name.rsplit('/').next().unwrap_or(name)
+}
+
+/// Extract the base command from a single pipeline segment (no pipes).
+fn extract_segment_base(segment: &str) -> String {
+    let trimmed = segment.trim();
+    let stripped = PATTERN_ENV_PREFIX_RE.replace(trimmed, "");
+    let stripped = stripped.trim();
+    if stripped.is_empty() {
+        return String::new();
+    }
+    let mut words = stripped.split_whitespace();
+    let first_raw = match words.next() {
+        Some(w) => w,
+        None => return String::new(),
+    };
+    let first = normalize_binary_name(first_raw);
+    if PATTERN_SUBCOMMAND_TOOLS.contains(&first) {
+        if let Some(sub) = words.next() {
+            if !sub.starts_with('-') {
+                return format!("{} {}", first, sub);
+            }
+        }
+    }
+    first.to_string()
+}
+
+/// Extract pipeline pattern from a command string.
+/// Splits on ` | ` (space-pipe-space) to distinguish real shell pipes from regex `|`.
+/// Shell strips quotes before tpf sees args, so `rg "foo|bar"` arrives as `rg foo|bar`
+/// — the bare `|` without spaces must NOT be treated as a pipe.
+///
+/// `"jest --runInBand 2>&1 | grep -E PASS | tail -15"` → `"jest | grep | tail"`
+/// `"git log --oneline"` → `"git log"`
+/// `"rg foo|bar path"` → `"rg"` (regex `|`, not a pipe)
+pub fn extract_pipeline_pattern(cmd: &str) -> String {
+    let mut segments = Vec::new();
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let bytes = cmd.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut last_split = 0;
+
+    while i < len {
+        let c = bytes[i];
+        if c == b'\'' && !in_double_quote {
+            in_single_quote = !in_single_quote;
+        } else if c == b'"' && !in_single_quote {
+            in_double_quote = !in_double_quote;
+        } else if !in_single_quote && !in_double_quote && c == b'|' {
+            if i + 1 < len && bytes[i + 1] == b'|' {
+                i += 2;
+                continue;
+            }
+            // Only treat as pipe if surrounded by spaces (real pipes always have spaces;
+            // regex | in args like `rg foo|bar` does not)
+            let has_space_before = i > 0 && bytes[i - 1] == b' ';
+            let has_space_after = i + 1 < len && bytes[i + 1] == b' ';
+            if has_space_before && has_space_after {
+                segments.push(&cmd[last_split..i]);
+                last_split = i + 1;
+            }
+        }
+        i += 1;
+    }
+    segments.push(&cmd[last_split..]);
+
+    let bases: Vec<String> = segments
+        .iter()
+        .map(|s| extract_segment_base(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    bases.join(" | ")
 }
 
 #[cfg(test)]
@@ -122,5 +296,116 @@ mod tests {
     fn test_execute_command_failure() {
         let (_stdout, _stderr, code) = execute_command("false", &[]).expect("false should run");
         assert_ne!(code, 0);
+    }
+
+    #[test]
+    fn test_shell_quote_simple() {
+        assert_eq!(shell_quote("git log | head"), "'git log | head'");
+    }
+
+    #[test]
+    fn test_shell_quote_with_single_quotes() {
+        assert_eq!(
+            shell_quote("git log --format='%s' | head"),
+            "'git log --format='\\''%s'\\'' | head'"
+        );
+    }
+
+    #[test]
+    fn test_shell_quote_empty() {
+        assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn test_extract_first_pipe_segment_simple() {
+        assert_eq!(extract_first_pipe_segment("git log | head"), "git log");
+    }
+
+    #[test]
+    fn test_extract_first_pipe_segment_no_pipe() {
+        assert_eq!(extract_first_pipe_segment("git status"), "git status");
+    }
+
+    #[test]
+    fn test_extract_first_pipe_segment_quoted_pipe() {
+        assert_eq!(
+            extract_first_pipe_segment("git log --format='%H | %s' | head"),
+            "git log --format='%H | %s'"
+        );
+    }
+
+    #[test]
+    fn test_extract_first_pipe_segment_double_pipe_skipped() {
+        assert_eq!(
+            extract_first_pipe_segment("cmd1 || cmd2 | cmd3"),
+            "cmd1 || cmd2"
+        );
+    }
+
+    #[test]
+    fn test_extract_pipeline_pattern_simple() {
+        assert_eq!(extract_pipeline_pattern("git log --oneline"), "git log");
+    }
+
+    #[test]
+    fn test_extract_pipeline_pattern_with_pipe() {
+        assert_eq!(
+            extract_pipeline_pattern("git log --oneline | head -5"),
+            "git log | head"
+        );
+    }
+
+    #[test]
+    fn test_extract_pipeline_pattern_multi_pipe() {
+        assert_eq!(
+            extract_pipeline_pattern("jest --runInBand 2>&1 | grep -E PASS | tail -15"),
+            "jest | grep | tail"
+        );
+    }
+
+    #[test]
+    fn test_extract_pipeline_pattern_path_normalization() {
+        assert_eq!(
+            extract_pipeline_pattern("../../node_modules/.bin/jest | head"),
+            "jest | head"
+        );
+    }
+
+    #[test]
+    fn test_extract_pipeline_pattern_env_prefix() {
+        assert_eq!(
+            extract_pipeline_pattern("RUST_LOG=debug cargo test | grep FAIL"),
+            "cargo test | grep"
+        );
+    }
+
+    #[test]
+    fn test_extract_pipeline_pattern_sudo() {
+        assert_eq!(
+            extract_pipeline_pattern("sudo git log | head"),
+            "git log | head"
+        );
+    }
+
+    #[test]
+    fn test_extract_pipeline_pattern_regex_pipe_not_split() {
+        // Regex | without spaces must NOT be treated as a pipe
+        assert_eq!(extract_pipeline_pattern("rg foo|bar path"), "rg");
+        assert_eq!(extract_pipeline_pattern("grep ON|CASCADE file"), "grep");
+        assert_eq!(
+            extract_pipeline_pattern("rg enableSelectAllMatching|otherThing src/"),
+            "rg"
+        );
+    }
+
+    #[test]
+    fn test_normalize_binary_name() {
+        assert_eq!(normalize_binary_name("jest"), "jest");
+        assert_eq!(
+            normalize_binary_name("../../node_modules/.bin/jest"),
+            "jest"
+        );
+        assert_eq!(normalize_binary_name("./scripts/build.sh"), "build.sh");
+        assert_eq!(normalize_binary_name("/usr/bin/git"), "git");
     }
 }

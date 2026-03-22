@@ -12,6 +12,163 @@ Works with **Claude Code** (PreToolUse hooks), **Codex** (instructions injection
 
 ---
 
+## Architectural Flow
+
+### Two Entry Points, One Brain
+
+TPF has exactly two command execution paths. Both funnel through `registry.rs`:
+
+**Path A — Hook adapters (Claude/Gemini):**
+```
+LLM tool → hook script → tpf rewrite "cmd" → registry::rewrite_command()
+  → Some(rewritten) → print to stdout, exit 0 → hook injects rewritten command
+  → None            → exit 1                  → hook passes original through
+```
+The rewritten command is `tpf <cmd>`, which the LLM tool then executes, hitting Path B.
+
+**Path B — Direct execution (`tpf <cmd>`):**
+```
+tpf <cmd> → main.rs::execute_filtered()
+  1. parse args (OsString → String)
+  2. load Config (~/.config/tpf/config.toml, defaults if missing)
+  3. load RecipeBook (~/.config/tpf/recipes/*.toml)
+  4. TimedExecution::start()
+  5. utils::execute_command(cmd_name, args) → (stdout, stderr, exit_code)
+  6. combine: raw = stderr + "\n" + stdout (stderr first, capped at 5MB)
+  7. registry::filter_output(cmd, raw, recipes, project) → (filtered, filter_type)
+  8. if exit_code != 0: tee::tee_and_hint(raw, slug, exit_code, config)
+  9. print filtered to stdout; print hint to stderr if present
+  10. learn::capture() if learn mode active
+  11. timer.track() → SQLite (silently ignored on error)
+  12. std::process::exit(exit_code) if non-zero
+```
+
+**Codex path** is different — no hook system. AGENTS.md instructions tell the LLM to prefix commands with `TPF_LLM_TOOL=codex tpf <cmd>`, directly hitting Path B. The `tpf rewrite` brain is not involved at runtime; instead, the CODEX_INSTRUCTIONS constant in setup.rs encodes the same rules as human-readable text.
+
+### Filter Cascade (registry.rs::filter_output)
+
+Three levels, first match wins:
+```
+1. RecipeBook::find(cmd, project) → recipe.apply(output)    → filter_type = "recipe:<name>"
+2. classify_command(cmd) → Supported → apply_filter(category) → filter_type = "stub"
+3. fallback                                                    → filter_type = "passthrough"
+```
+
+Recipe matching: project-scoped recipes checked first, then global. First regex match wins.
+Stub filters: strip_ansi, remove noise lines, truncate. Category-specific (git, cargo, ls, find, tree).
+Passthrough: output returned unchanged, still tracked for analytics.
+
+### Recipe Pipeline (recipes.rs::try_apply)
+
+Seven steps, always this order:
+```
+1. strip_ansi         — remove ANSI escape codes
+2. remove_lines       — drop lines matching any regex
+3. keep_lines         — keep only lines matching at least one regex
+4. replace            — regex substitution within each line
+5. remove_blank_lines — collapse consecutive blank lines
+6. max_lines          — truncate (head/tail/both via lines_from)
+7. on_empty           — fallback message if result is empty
+```
+
+On any error in the pipeline, recipe.apply() returns raw output unchanged (fallback safety).
+
+---
+
+## Design Patterns (derived from code)
+
+### P1: Single Brain
+
+All rewrite decisions flow through `registry::rewrite_command()`. The Claude hook script, Gemini hook script, and `tpf rewrite` CLI all call this one function. Codex AGENTS.md instructions encode the same rules as text. There is no per-tool rewrite logic.
+
+Evidence: `rewrite.rs` is 19 lines — it loads config, calls `registry::rewrite_command()`, prints or exits. Hook scripts call `tpf rewrite`. CODEX_INSTRUCTIONS mirrors the same ignored-commands list and operator rules.
+
+### P2: Rewrite Protocol
+
+`rewrite_command()` returns `Option<String>`:
+- `Some(rewritten)` → adapter uses it (exit 0)
+- `None` → adapter passes through unchanged (exit 1)
+
+This is the contract between the brain and all adapters. The hook scripts use `|| exit 0` to handle None gracefully.
+
+### P3: Three-Tier Command Classification
+
+```
+Ignored    → never rewrite, never proxy (cd, echo, cat, head, tail, etc.)
+Supported  → rewrite + apply stub filter (git, cargo, ls, find, tree)
+Unsupported → rewrite + passthrough (docker, npm, python, ssh, etc.)
+```
+
+Key: Unsupported commands ARE still rewritten and tracked. Only Ignored commands produce None from rewrite_single().
+
+### P4: Operator Safety Hierarchy
+
+Four tiers of shell operator handling, checked in this order:
+
+```
+1. has_dangerous_operators() → reject entire command (return None)
+   Catches: ||, >, >>, <, `, lone &, $()
+   Exception: fd duplication (2>&1, 1>&2) is safe — detected and skipped
+
+2. split_chain() → split on unquoted && and ;, rewrite each segment independently
+   Ignored segments pass through unchanged (e.g., "source .env" stays as-is)
+   If NO segment is rewritable → return None
+
+3. split_pipeline() → split on unquoted |, rewrite ONLY the first segment
+   Subsequent pipe segments pass through unchanged (head, grep, wc, etc.)
+
+4. rewrite_single() → strip env prefix, check ignored/excluded, prepend "tpf "
+```
+
+All three splitters (has_dangerous_operators, split_chain, split_pipeline) share the same quote-awareness logic: track in_single_quote/in_double_quote state, skip all operators inside quotes.
+
+### P5: Env Prefix Preservation
+
+`strip_env_prefix()` removes `sudo` and `VAR=val` prefixes for classification but the rewrite preserves them:
+```
+"GIT_PAGER=cat git log" → strip → "git log" (for matching) → "GIT_PAGER=cat tpf git log"
+"sudo git status"       → strip → "git status" (for matching) → "sudo tpf git status"
+```
+
+The prefix is computed as `&cmd[..cmd.len() - stripped.len()]` and prepended to the rewrite.
+
+### P6: Fallback Safety
+
+Every side-effect operation has a fallback that never blocks the user:
+- Filter error → return raw output unchanged (`recipe.apply()` catches all errors)
+- Tracking error → silently ignored (`let _ = tracker.record(...)` in TimedExecution::track)
+- Tee error → silently returns None (`.ok()?` chain in write_tee_file)
+- Learn error → silently ignored (eprintln warning only)
+- Config missing → use defaults (`Config::load().unwrap_or_default()`)
+
+### P7: Exit Code Propagation
+
+Non-zero exit codes from the underlying command are always propagated via `std::process::exit(exit_code)` at the end of execute_filtered(). This happens AFTER all output printing, tracking, and learn capture — so the user gets filtered output and the stats are recorded before the process exits with the correct code.
+
+### P8: Volume-Weighted Aggregation
+
+All per-group savings percentages in SQL use `SUM(saved_tokens) * 100.0 / SUM(input_tokens)`, not `AVG(savings_pct)`. This prevents small commands (100 tokens at 25%) from skewing the average equally against large commands (25K tokens at 88%). The GainSummary overall_savings_pct and all get_by_* queries use this formula.
+
+### P9: Tool Attribution via Environment
+
+LLM tool identity flows through the `TPF_LLM_TOOL` env var:
+- Claude hook script prepends `TPF_LLM_TOOL=claude` to the rewritten command
+- Gemini hook script prepends `TPF_LLM_TOOL=gemini`
+- Codex instructions tell the LLM to prefix with `TPF_LLM_TOOL=codex tpf`
+- Direct CLI use → empty string (no env var)
+
+Read in `TimedExecution::track()` via `std::env::var("TPF_LLM_TOOL").unwrap_or_default()`. Same pattern for `TPF_LLM_MODEL`.
+
+### P10: Codex Sandbox Integration
+
+Codex runs in a sandboxed environment (workspace-write mode). `tpf init --tool codex`:
+1. Writes AGENTS.md instructions to `~/.codex/AGENTS.md`
+2. Adds `[sandbox_workspace_write] writable_roots` to `~/.codex/config.toml` pointing to `~/.local/share/tpf`
+
+Uses marker comments (`# [tpf:sandbox-start]` / `# [tpf:sandbox-end]`) for clean removal during uninstall. If the section already exists (user-configured), prints a manual instruction instead of risking TOML corruption.
+
+---
+
 ## Current Task: Build Phase 1 — Foundation + Statistics
 
 Execute these in order. Do NOT ask questions — all decisions are made below. Commit after each logical chunk.

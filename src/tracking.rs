@@ -1,3 +1,9 @@
+//! SQLite-backed command tracking and analytics queries.
+//!
+//! Records every command with token counts, savings, execution time, LLM tool/model,
+//! project path, and pipeline pattern. Provides aggregation queries for the dashboard.
+//! Volume-weighted savings: `SUM(saved) / SUM(input)`, not `AVG(pct)`.
+
 use anyhow::{Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection};
@@ -11,6 +17,7 @@ CREATE TABLE IF NOT EXISTS commands (
     id INTEGER PRIMARY KEY,
     timestamp TEXT NOT NULL,
     original_cmd TEXT NOT NULL,
+    base_cmd TEXT NOT NULL DEFAULT '',
     tpf_cmd TEXT NOT NULL,
     input_tokens INTEGER NOT NULL,
     output_tokens INTEGER NOT NULL,
@@ -20,12 +27,58 @@ CREATE TABLE IF NOT EXISTS commands (
     project_path TEXT DEFAULT '',
     llm_tool TEXT DEFAULT '',
     llm_model TEXT DEFAULT '',
-    filter_type TEXT DEFAULT 'rust'
+    filter_type TEXT DEFAULT 'rust',
+    pipeline_pattern TEXT DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_timestamp ON commands(timestamp);
 CREATE INDEX IF NOT EXISTS idx_project ON commands(project_path);
 CREATE INDEX IF NOT EXISTS idx_llm_tool ON commands(llm_tool);
+CREATE INDEX IF NOT EXISTS idx_base_cmd ON commands(base_cmd);
+CREATE INDEX IF NOT EXISTS idx_pipeline_pattern ON commands(pipeline_pattern);
 "#;
+
+/// Tools that have subcommands — base_cmd keeps first two words.
+/// Everything else: base_cmd is just the first word.
+const SUBCOMMAND_TOOLS: &[&str] = &[
+    "git",
+    "cargo",
+    "docker",
+    "kubectl",
+    "npm",
+    "yarn",
+    "pnpm",
+    "go",
+    "pip",
+    "terraform",
+    "helm",
+    "make",
+    "cmake",
+    "systemctl",
+    "brew",
+];
+
+/// Extract the base command for aggregation.
+///
+/// `git log --oneline -5`  → `git log`
+/// `cargo test --release`  → `cargo test`
+/// `ls -la /some/path`     → `ls`
+/// `python script.py`      → `python`
+pub fn extract_base_cmd(cmd: &str) -> String {
+    let mut words = cmd.split_whitespace();
+    let first = match words.next() {
+        Some(w) => w,
+        None => return String::new(),
+    };
+    if SUBCOMMAND_TOOLS.contains(&first) {
+        if let Some(sub) = words.next() {
+            // Skip flags as subcommand (e.g. "git -C /path log" → "git")
+            if !sub.starts_with('-') {
+                return format!("{} {}", first, sub);
+            }
+        }
+    }
+    first.to_string()
+}
 
 pub struct Tracker {
     conn: Connection,
@@ -66,8 +119,15 @@ impl QueryFilter {
             clauses.push(format!("llm_tool = ?{}", params.len()));
         }
         if let Some(ref p) = self.project {
-            params.push(p.clone());
-            clauses.push(format!("project_path = ?{}", params.len()));
+            if p.starts_with('/') {
+                // Absolute path — exact match
+                params.push(p.clone());
+                clauses.push(format!("project_path = ?{}", params.len()));
+            } else {
+                // Name/substring — LIKE match
+                params.push(format!("%{}%", p));
+                clauses.push(format!("project_path LIKE ?{}", params.len()));
+            }
         }
         for condition in extra {
             clauses.push(condition.to_string());
@@ -89,6 +149,7 @@ impl QueryFilter {
 pub struct ToolSummary {
     pub tool: String,
     pub total_commands: usize,
+    pub total_input_tokens: usize,
     pub total_saved_tokens: usize,
     pub avg_savings_pct: f64,
 }
@@ -97,6 +158,7 @@ pub struct ToolSummary {
 pub struct ProjectSummary {
     pub project: String,
     pub total_commands: usize,
+    pub total_input_tokens: usize,
     pub total_saved_tokens: usize,
     pub avg_savings_pct: f64,
 }
@@ -105,6 +167,7 @@ pub struct ProjectSummary {
 pub struct ModelSummary {
     pub model: String,
     pub total_commands: usize,
+    pub total_input_tokens: usize,
     pub total_saved_tokens: usize,
     pub avg_savings_pct: f64,
 }
@@ -113,6 +176,7 @@ pub struct ModelSummary {
 pub struct CategorySummary {
     pub category: String,
     pub total_commands: usize,
+    pub total_input_tokens: usize,
     pub total_saved_tokens: usize,
     pub avg_savings_pct: f64,
 }
@@ -121,6 +185,7 @@ pub struct CategorySummary {
 pub struct FilterTypeSummary {
     pub filter_type: String,
     pub total_commands: usize,
+    pub total_input_tokens: usize,
     pub total_saved_tokens: usize,
     pub avg_savings_pct: f64,
 }
@@ -139,6 +204,7 @@ pub struct ProjectToolEntry {
     pub project: String,
     pub tool: String,
     pub total_commands: usize,
+    pub total_input_tokens: usize,
     pub total_saved_tokens: usize,
     pub avg_savings_pct: f64,
 }
@@ -148,6 +214,17 @@ pub struct CumulativeEntry {
     pub day: String,
     pub daily_saved: usize,
     pub cumulative_saved: usize,
+}
+
+#[derive(Debug)]
+pub struct SavingsOpportunity {
+    pub base_cmd: String,
+    pub project: String,
+    pub count: usize,
+    pub avg_input_tokens: usize,
+    pub avg_savings_pct: f64,
+    pub total_wasted: usize,
+    pub sample_commands: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -164,8 +241,19 @@ pub struct GainSummary {
 pub struct CommandSavings {
     pub command: String,
     pub count: usize,
+    pub total_input_tokens: usize,
     pub saved_tokens: usize,
     pub avg_savings_pct: f64,
+}
+
+#[derive(Debug)]
+pub struct PatternGroup {
+    pub pattern: String,
+    pub count: usize,
+    pub total_input_tokens: usize,
+    pub saved_tokens: usize,
+    pub avg_savings_pct: f64,
+    pub commands: Vec<CommandSavings>,
 }
 
 #[derive(Debug)]
@@ -223,6 +311,89 @@ impl Tracker {
                 .execute_batch("CREATE INDEX IF NOT EXISTS idx_llm_model ON commands(llm_model)");
             conn.pragma_update(None, "user_version", 2)?;
         }
+        if version < 3 {
+            // Migration v3: add base_cmd column for proper aggregation
+            let _ = conn
+                .execute_batch("ALTER TABLE commands ADD COLUMN base_cmd TEXT NOT NULL DEFAULT ''");
+            let _ =
+                conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_base_cmd ON commands(base_cmd)");
+            // Backfill existing rows
+            let mut stmt =
+                conn.prepare("SELECT id, original_cmd FROM commands WHERE base_cmd = ''")?;
+            let rows: Vec<(i64, String)> = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .filter_map(|r| r.ok())
+                .collect();
+            for (id, cmd) in &rows {
+                let base = extract_base_cmd(cmd);
+                let _ = conn.execute(
+                    "UPDATE commands SET base_cmd = ?1 WHERE id = ?2",
+                    params![base, id],
+                );
+            }
+            conn.pragma_update(None, "user_version", 3)?;
+        }
+        if version < 4 {
+            // Migration v4: add pipeline_pattern column
+            let _ = conn
+                .execute_batch("ALTER TABLE commands ADD COLUMN pipeline_pattern TEXT DEFAULT ''");
+            let _ = conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_pipeline_pattern ON commands(pipeline_pattern)",
+            );
+            // Backfill existing rows
+            let mut stmt =
+                conn.prepare("SELECT id, original_cmd FROM commands WHERE pipeline_pattern = ''")?;
+            let rows: Vec<(i64, String)> = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .filter_map(|r| r.ok())
+                .collect();
+            for (id, cmd) in &rows {
+                let pattern = crate::utils::extract_pipeline_pattern(cmd);
+                let _ = conn.execute(
+                    "UPDATE commands SET pipeline_pattern = ?1 WHERE id = ?2",
+                    params![pattern, id],
+                );
+            }
+            conn.pragma_update(None, "user_version", 4)?;
+        }
+        if version < 5 {
+            // Migration v5: recompute pipeline_pattern with space-aware pipe detection
+            // v4 incorrectly split regex | (e.g. rg "foo|bar") as shell pipes
+            let mut stmt = conn.prepare("SELECT id, original_cmd FROM commands")?;
+            let rows: Vec<(i64, String)> = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .filter_map(|r| r.ok())
+                .collect();
+            for (id, cmd) in &rows {
+                let pattern = crate::utils::extract_pipeline_pattern(cmd);
+                let _ = conn.execute(
+                    "UPDATE commands SET pipeline_pattern = ?1 WHERE id = ?2",
+                    params![pattern, id],
+                );
+            }
+            conn.pragma_update(None, "user_version", 5)?;
+        }
+        if version < 6 {
+            // Migration v6: normalize project_path to git root
+            // Subdirectories like my-project/packages/api → my-project
+            let mut stmt = conn
+                .prepare("SELECT DISTINCT project_path FROM commands WHERE project_path != ''")?;
+            let paths: Vec<String> = stmt
+                .query_map([], |row| row.get(0))?
+                .filter_map(|r| r.ok())
+                .collect();
+            for path in &paths {
+                if let Some(root) = crate::utils::resolve_git_root_for_path(path) {
+                    if root != *path {
+                        let _ = conn.execute(
+                            "UPDATE commands SET project_path = ?1 WHERE project_path = ?2",
+                            params![root, path],
+                        );
+                    }
+                }
+            }
+            conn.pragma_update(None, "user_version", 6)?;
+        }
 
         Ok(Self {
             conn,
@@ -251,12 +422,15 @@ impl Tracker {
         filter_type: &str,
     ) -> Result<()> {
         let timestamp = Utc::now().to_rfc3339();
+        let base_cmd = extract_base_cmd(original_cmd);
+        let pipeline_pattern = crate::utils::extract_pipeline_pattern(original_cmd);
         self.conn.execute(
-            "INSERT INTO commands (timestamp, original_cmd, tpf_cmd, input_tokens, output_tokens, saved_tokens, savings_pct, exec_time_ms, project_path, llm_tool, llm_model, filter_type)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO commands (timestamp, original_cmd, base_cmd, tpf_cmd, input_tokens, output_tokens, saved_tokens, savings_pct, exec_time_ms, project_path, llm_tool, llm_model, filter_type, pipeline_pattern)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 timestamp,
                 original_cmd,
+                base_cmd,
                 tpf_cmd,
                 input_tokens as i64,
                 output_tokens as i64,
@@ -267,6 +441,7 @@ impl Tracker {
                 llm_tool,
                 llm_model,
                 filter_type,
+                pipeline_pattern,
             ],
         ).context("Failed to insert command record")?;
 
@@ -284,6 +459,22 @@ impl Tracker {
             )
             .context("Failed to cleanup old records")?;
         Ok(())
+    }
+
+    /// Lightweight aggregate for the status dashboard: (count, saved_tokens, input_tokens)
+    pub fn aggregate_totals(&self) -> Result<(usize, usize, usize)> {
+        let row = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(saved_tokens),0), COALESCE(SUM(input_tokens),0) FROM commands",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)? as usize,
+                    row.get::<_, i64>(1)? as usize,
+                    row.get::<_, i64>(2)? as usize,
+                ))
+            },
+        )?;
+        Ok(row)
     }
 
     pub fn get_summary(&self, filter: &QueryFilter) -> Result<GainSummary> {
@@ -361,7 +552,9 @@ impl Tracker {
     pub fn get_by_command(&self, filter: &QueryFilter) -> Result<Vec<CommandSavings>> {
         let (where_clause, param_vals) = filter.build_where();
         let query = format!(
-            "SELECT original_cmd, COUNT(*), SUM(saved_tokens), AVG(savings_pct) FROM commands{} GROUP BY original_cmd ORDER BY SUM(saved_tokens) DESC LIMIT 10",
+            "SELECT base_cmd, COUNT(*), SUM(input_tokens), SUM(saved_tokens), CASE WHEN SUM(input_tokens) > 0 THEN SUM(saved_tokens) * 100.0 / SUM(input_tokens) ELSE 0.0 END \
+             FROM commands{} \
+             GROUP BY base_cmd ORDER BY SUM(input_tokens) DESC LIMIT 20",
             where_clause
         );
         let sql_params = QueryFilter::to_sql_params(&param_vals);
@@ -372,8 +565,103 @@ impl Tracker {
                 Ok(CommandSavings {
                     command: row.get(0)?,
                     count: row.get::<_, i64>(1)? as usize,
-                    saved_tokens: row.get::<_, i64>(2)? as usize,
-                    avg_savings_pct: row.get(3)?,
+                    total_input_tokens: row.get::<_, i64>(2)? as usize,
+                    saved_tokens: row.get::<_, i64>(3)? as usize,
+                    avg_savings_pct: row.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(records)
+    }
+
+    pub fn get_by_pipeline_pattern(&self, filter: &QueryFilter) -> Result<Vec<CommandSavings>> {
+        let (where_clause, param_vals) = filter.build_where();
+        let query = format!(
+            "SELECT pipeline_pattern, COUNT(*), SUM(input_tokens), SUM(saved_tokens), CASE WHEN SUM(input_tokens) > 0 THEN SUM(saved_tokens) * 100.0 / SUM(input_tokens) ELSE 0.0 END \
+             FROM commands{} \
+             GROUP BY pipeline_pattern ORDER BY SUM(input_tokens) DESC LIMIT 20",
+            where_clause
+        );
+        let sql_params = QueryFilter::to_sql_params(&param_vals);
+
+        let mut stmt = self.conn.prepare(&query)?;
+        let records = stmt
+            .query_map(sql_params.as_slice(), |row| {
+                Ok(CommandSavings {
+                    command: row.get(0)?,
+                    count: row.get::<_, i64>(1)? as usize,
+                    total_input_tokens: row.get::<_, i64>(2)? as usize,
+                    saved_tokens: row.get::<_, i64>(3)? as usize,
+                    avg_savings_pct: row.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(records)
+    }
+
+    pub fn get_patterns_grouped(
+        &self,
+        filter: &QueryFilter,
+        max_patterns: usize,
+        max_cmds_per: usize,
+    ) -> Result<Vec<PatternGroup>> {
+        let top_patterns = self.get_by_pipeline_pattern(filter)?;
+
+        let mut groups = Vec::new();
+        for ps in top_patterns.into_iter().take(max_patterns) {
+            let commands = self.get_commands_for_pattern(&ps.command, filter, max_cmds_per)?;
+            groups.push(PatternGroup {
+                pattern: ps.command,
+                count: ps.count,
+                total_input_tokens: ps.total_input_tokens,
+                saved_tokens: ps.saved_tokens,
+                avg_savings_pct: ps.avg_savings_pct,
+                commands,
+            });
+        }
+        Ok(groups)
+    }
+
+    fn get_commands_for_pattern(
+        &self,
+        pattern: &str,
+        filter: &QueryFilter,
+        limit: usize,
+    ) -> Result<Vec<CommandSavings>> {
+        let (base_where, mut param_vals) = filter.build_where();
+        param_vals.push(pattern.to_string());
+        let pattern_idx = param_vals.len();
+
+        let where_clause = if base_where.is_empty() {
+            format!(" WHERE pipeline_pattern = ?{}", pattern_idx)
+        } else {
+            format!("{} AND pipeline_pattern = ?{}", base_where, pattern_idx)
+        };
+
+        let query = format!(
+            "SELECT original_cmd, COUNT(*), SUM(input_tokens), SUM(saved_tokens), \
+             CASE WHEN SUM(input_tokens) > 0 THEN SUM(saved_tokens) * 100.0 / SUM(input_tokens) ELSE 0.0 END \
+             FROM commands{} \
+             GROUP BY original_cmd ORDER BY SUM(input_tokens) DESC LIMIT ?{}",
+            where_clause,
+            param_vals.len() + 1
+        );
+
+        let mut sql_params = QueryFilter::to_sql_params(&param_vals);
+        let limit_val = limit as i64;
+        sql_params.push(&limit_val);
+
+        let mut stmt = self.conn.prepare(&query)?;
+        let records = stmt
+            .query_map(sql_params.as_slice(), |row| {
+                Ok(CommandSavings {
+                    command: row.get(0)?,
+                    count: row.get::<_, i64>(1)? as usize,
+                    total_input_tokens: row.get::<_, i64>(2)? as usize,
+                    saved_tokens: row.get::<_, i64>(3)? as usize,
+                    avg_savings_pct: row.get(4)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -420,7 +708,7 @@ impl Tracker {
     pub fn get_by_tool(&self, filter: &QueryFilter) -> Result<Vec<ToolSummary>> {
         let (where_clause, param_vals) = filter.build_where_with(&["llm_tool != ''"]);
         let query = format!(
-            "SELECT llm_tool, COUNT(*), SUM(saved_tokens), AVG(savings_pct) FROM commands{} GROUP BY llm_tool ORDER BY SUM(saved_tokens) DESC",
+            "SELECT llm_tool, COUNT(*), SUM(input_tokens), SUM(saved_tokens), CASE WHEN SUM(input_tokens) > 0 THEN SUM(saved_tokens) * 100.0 / SUM(input_tokens) ELSE 0.0 END FROM commands{} GROUP BY llm_tool ORDER BY SUM(input_tokens) DESC",
             where_clause
         );
         let sql_params = QueryFilter::to_sql_params(&param_vals);
@@ -431,8 +719,9 @@ impl Tracker {
                 Ok(ToolSummary {
                     tool: row.get(0)?,
                     total_commands: row.get::<_, i64>(1)? as usize,
-                    total_saved_tokens: row.get::<_, i64>(2)? as usize,
-                    avg_savings_pct: row.get(3)?,
+                    total_input_tokens: row.get::<_, i64>(2)? as usize,
+                    total_saved_tokens: row.get::<_, i64>(3)? as usize,
+                    avg_savings_pct: row.get(4)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -443,7 +732,7 @@ impl Tracker {
     pub fn get_by_model(&self, filter: &QueryFilter) -> Result<Vec<ModelSummary>> {
         let (where_clause, param_vals) = filter.build_where_with(&["llm_model != ''"]);
         let query = format!(
-            "SELECT llm_model, COUNT(*), SUM(saved_tokens), AVG(savings_pct) FROM commands{} GROUP BY llm_model ORDER BY SUM(saved_tokens) DESC",
+            "SELECT llm_model, COUNT(*), SUM(input_tokens), SUM(saved_tokens), CASE WHEN SUM(input_tokens) > 0 THEN SUM(saved_tokens) * 100.0 / SUM(input_tokens) ELSE 0.0 END FROM commands{} GROUP BY llm_model ORDER BY SUM(input_tokens) DESC",
             where_clause
         );
         let sql_params = QueryFilter::to_sql_params(&param_vals);
@@ -454,8 +743,9 @@ impl Tracker {
                 Ok(ModelSummary {
                     model: row.get(0)?,
                     total_commands: row.get::<_, i64>(1)? as usize,
-                    total_saved_tokens: row.get::<_, i64>(2)? as usize,
-                    avg_savings_pct: row.get(3)?,
+                    total_input_tokens: row.get::<_, i64>(2)? as usize,
+                    total_saved_tokens: row.get::<_, i64>(3)? as usize,
+                    avg_savings_pct: row.get(4)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -466,7 +756,7 @@ impl Tracker {
     pub fn get_by_project(&self, filter: &QueryFilter) -> Result<Vec<ProjectSummary>> {
         let (where_clause, param_vals) = filter.build_where_with(&["project_path != ''"]);
         let query = format!(
-            "SELECT project_path, COUNT(*), SUM(saved_tokens), AVG(savings_pct) FROM commands{} GROUP BY project_path ORDER BY SUM(saved_tokens) DESC LIMIT 10",
+            "SELECT project_path, COUNT(*), SUM(input_tokens), SUM(saved_tokens), CASE WHEN SUM(input_tokens) > 0 THEN SUM(saved_tokens) * 100.0 / SUM(input_tokens) ELSE 0.0 END FROM commands{} GROUP BY project_path ORDER BY SUM(input_tokens) DESC LIMIT 10",
             where_clause
         );
         let sql_params = QueryFilter::to_sql_params(&param_vals);
@@ -477,8 +767,9 @@ impl Tracker {
                 Ok(ProjectSummary {
                     project: row.get(0)?,
                     total_commands: row.get::<_, i64>(1)? as usize,
-                    total_saved_tokens: row.get::<_, i64>(2)? as usize,
-                    avg_savings_pct: row.get(3)?,
+                    total_input_tokens: row.get::<_, i64>(2)? as usize,
+                    total_saved_tokens: row.get::<_, i64>(3)? as usize,
+                    avg_savings_pct: row.get(4)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -500,9 +791,9 @@ impl Tracker {
                     WHEN original_cmd LIKE 'tree%' THEN 'tree' \
                     ELSE 'other' \
                 END as category, \
-                COUNT(*), SUM(saved_tokens), AVG(savings_pct) \
+                COUNT(*), SUM(input_tokens), SUM(saved_tokens), CASE WHEN SUM(input_tokens) > 0 THEN SUM(saved_tokens) * 100.0 / SUM(input_tokens) ELSE 0.0 END \
              FROM commands{} \
-             GROUP BY category ORDER BY SUM(saved_tokens) DESC",
+             GROUP BY category ORDER BY SUM(input_tokens) DESC",
             where_clause
         );
         let sql_params = QueryFilter::to_sql_params(&param_vals);
@@ -513,8 +804,9 @@ impl Tracker {
                 Ok(CategorySummary {
                     category: row.get(0)?,
                     total_commands: row.get::<_, i64>(1)? as usize,
-                    total_saved_tokens: row.get::<_, i64>(2)? as usize,
-                    avg_savings_pct: row.get(3)?,
+                    total_input_tokens: row.get::<_, i64>(2)? as usize,
+                    total_saved_tokens: row.get::<_, i64>(3)? as usize,
+                    avg_savings_pct: row.get(4)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -525,7 +817,7 @@ impl Tracker {
     pub fn get_by_filter_type(&self, filter: &QueryFilter) -> Result<Vec<FilterTypeSummary>> {
         let (where_clause, param_vals) = filter.build_where();
         let query = format!(
-            "SELECT filter_type, COUNT(*), SUM(saved_tokens), AVG(savings_pct) FROM commands{} GROUP BY filter_type ORDER BY SUM(saved_tokens) DESC",
+            "SELECT filter_type, COUNT(*), SUM(input_tokens), SUM(saved_tokens), CASE WHEN SUM(input_tokens) > 0 THEN SUM(saved_tokens) * 100.0 / SUM(input_tokens) ELSE 0.0 END FROM commands{} GROUP BY filter_type ORDER BY SUM(input_tokens) DESC",
             where_clause
         );
         let sql_params = QueryFilter::to_sql_params(&param_vals);
@@ -536,8 +828,9 @@ impl Tracker {
                 Ok(FilterTypeSummary {
                     filter_type: row.get(0)?,
                     total_commands: row.get::<_, i64>(1)? as usize,
-                    total_saved_tokens: row.get::<_, i64>(2)? as usize,
-                    avg_savings_pct: row.get(3)?,
+                    total_input_tokens: row.get::<_, i64>(2)? as usize,
+                    total_saved_tokens: row.get::<_, i64>(3)? as usize,
+                    avg_savings_pct: row.get(4)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -596,6 +889,64 @@ impl Tracker {
         })
     }
 
+    /// Get commands with low savings, ordered by total wasted tokens.
+    /// Groups by (base_cmd, project_path) for project-scoped recipe targeting.
+    pub fn get_low_savings(
+        &self,
+        min_runs: usize,
+        max_savings_pct: f64,
+        filter: &QueryFilter,
+    ) -> Result<Vec<SavingsOpportunity>> {
+        let (where_clause, param_vals) = filter.build_where();
+
+        let query = format!(
+            "SELECT base_cmd, project_path, \
+             COUNT(*), \
+             CAST(AVG(input_tokens) AS INTEGER), \
+             CASE WHEN SUM(input_tokens) > 0 THEN SUM(saved_tokens) * 100.0 / SUM(input_tokens) ELSE 0.0 END, \
+             SUM(output_tokens), \
+             GROUP_CONCAT(DISTINCT SUBSTR(original_cmd, 1, 100)) \
+             FROM commands{} \
+             GROUP BY base_cmd, project_path \
+             HAVING COUNT(*) >= ?{} AND CASE WHEN SUM(input_tokens) > 0 THEN SUM(saved_tokens) * 100.0 / SUM(input_tokens) ELSE 0.0 END <= ?{} \
+             ORDER BY SUM(output_tokens) DESC \
+             LIMIT 20",
+            where_clause,
+            param_vals.len() + 1,
+            param_vals.len() + 2,
+        );
+
+        let mut sql_params = QueryFilter::to_sql_params(&param_vals);
+        let min_runs_val = min_runs as i64;
+        sql_params.push(&min_runs_val);
+        sql_params.push(&max_savings_pct);
+
+        let mut stmt = self.conn.prepare(&query)?;
+        let records = stmt
+            .query_map(sql_params.as_slice(), |row| {
+                let samples_raw: String = row.get::<_, String>(6).unwrap_or_default();
+                let sample_commands: Vec<String> = samples_raw
+                    .split(',')
+                    .take(3)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+
+                Ok(SavingsOpportunity {
+                    base_cmd: row.get(0)?,
+                    project: row.get(1)?,
+                    count: row.get::<_, i64>(2)? as usize,
+                    avg_input_tokens: row.get::<_, i64>(3)? as usize,
+                    avg_savings_pct: row.get(4)?,
+                    total_wasted: row.get::<_, i64>(5)? as usize,
+                    sample_commands,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(records)
+    }
+
     pub fn get_by_month(&self, filter: &QueryFilter) -> Result<Vec<(String, usize)>> {
         let (where_clause, param_vals) = filter.build_where();
         let query = format!(
@@ -618,7 +969,7 @@ impl Tracker {
         let (where_clause, param_vals) =
             filter.build_where_with(&["project_path != ''", "llm_tool != ''"]);
         let query = format!(
-            "SELECT project_path, llm_tool, COUNT(*), SUM(saved_tokens), AVG(savings_pct) FROM commands{} GROUP BY project_path, llm_tool ORDER BY SUM(saved_tokens) DESC LIMIT 20",
+            "SELECT project_path, llm_tool, COUNT(*), SUM(input_tokens), SUM(saved_tokens), CASE WHEN SUM(input_tokens) > 0 THEN SUM(saved_tokens) * 100.0 / SUM(input_tokens) ELSE 0.0 END FROM commands{} GROUP BY project_path, llm_tool ORDER BY SUM(input_tokens) DESC LIMIT 20",
             where_clause
         );
         let sql_params = QueryFilter::to_sql_params(&param_vals);
@@ -630,8 +981,9 @@ impl Tracker {
                     project: row.get(0)?,
                     tool: row.get(1)?,
                     total_commands: row.get::<_, i64>(2)? as usize,
-                    total_saved_tokens: row.get::<_, i64>(3)? as usize,
-                    avg_savings_pct: row.get(4)?,
+                    total_input_tokens: row.get::<_, i64>(3)? as usize,
+                    total_saved_tokens: row.get::<_, i64>(4)? as usize,
+                    avg_savings_pct: row.get(5)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -704,9 +1056,7 @@ impl TimedExecution {
 
         let llm_tool = std::env::var("TPF_LLM_TOOL").unwrap_or_default();
         let llm_model = std::env::var("TPF_LLM_MODEL").unwrap_or_default();
-        let project_path = std::env::current_dir()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let project_path = crate::utils::resolve_project_root();
 
         // Silently ignore tracking errors
         if let Ok(tracker) = Tracker::new(db_path) {
@@ -732,6 +1082,31 @@ impl TimedExecution {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn test_extract_base_cmd() {
+        // Subcommand tools: keep first 2 words
+        assert_eq!(extract_base_cmd("git status"), "git status");
+        assert_eq!(extract_base_cmd("git log --oneline -5"), "git log");
+        assert_eq!(extract_base_cmd("cargo test --release"), "cargo test");
+        assert_eq!(extract_base_cmd("docker ps -a"), "docker ps");
+        assert_eq!(extract_base_cmd("npm install lodash"), "npm install");
+
+        // Bare tool name (no subcommand)
+        assert_eq!(extract_base_cmd("git"), "git");
+        assert_eq!(extract_base_cmd("cargo"), "cargo");
+
+        // Non-subcommand tools: first word only
+        assert_eq!(extract_base_cmd("ls -la /tmp"), "ls");
+        assert_eq!(extract_base_cmd("python script.py"), "python");
+        assert_eq!(extract_base_cmd("find . -name '*.rs'"), "find");
+
+        // Flags as subcommand should be skipped
+        assert_eq!(extract_base_cmd("git -C /path log"), "git");
+
+        // Empty
+        assert_eq!(extract_base_cmd(""), "");
+    }
 
     fn temp_db() -> PathBuf {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -1113,6 +1488,60 @@ mod tests {
             .expect("should get recent");
         assert_eq!(recent.len(), 1);
         assert!(recent[0].exec_time_ms >= 10);
+        std::fs::remove_file(&db_path).ok();
+    }
+
+    #[test]
+    fn test_savings_pct_volume_weighted() {
+        let db_path = temp_db();
+        let tracker = Tracker::new(&db_path).expect("should create tracker");
+
+        // Small command: input=100, saved=10 → 10% per-row
+        tracker
+            .record(
+                "git status",
+                "tpf git status",
+                100,
+                90,
+                10,
+                10.0,
+                50,
+                "/tmp",
+                "",
+                "",
+                "stub",
+            )
+            .expect("should record");
+
+        // Large command: input=10000, saved=9000 → 90% per-row
+        tracker
+            .record(
+                "git status",
+                "tpf git status",
+                10000,
+                1000,
+                9000,
+                90.0,
+                100,
+                "/tmp",
+                "",
+                "",
+                "stub",
+            )
+            .expect("should record");
+
+        // Old AVG(savings_pct) would give (10+90)/2 = 50%. Wrong.
+        // Volume-weighted: SUM(saved)/SUM(input) = 9010/10100 = 89.2%. Correct.
+        let by_cmd = tracker
+            .get_by_command(&QueryFilter::new())
+            .expect("should get by command");
+        assert_eq!(by_cmd.len(), 1);
+        let pct = by_cmd[0].avg_savings_pct;
+        assert!(
+            (pct - 89.2).abs() < 1.0,
+            "expected ~89.2% volume-weighted savings, got {:.1}%",
+            pct
+        );
         std::fs::remove_file(&db_path).ok();
     }
 }

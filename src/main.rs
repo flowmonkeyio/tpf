@@ -1,8 +1,23 @@
+//! tpf — Token Proxy Filter
+//!
+//! Tool-agnostic CLI proxy that minimizes LLM token consumption by filtering
+//! command output. Works with Claude Code, Gemini CLI, and Codex.
+//!
+//! Two execution paths:
+//! - **External** (`tpf <cmd>`) — direct argv, optional piping via `TPF_PIPE`
+//! - **Exec** (`tpf exec '<pipeline>'`) — full shell interpretation via `sh -c`
+//!
+//! Both paths go through `process_output()` for filtering, tracking, and learn capture.
+
+mod analyze;
 mod config;
 mod gain;
 mod learn;
+mod recipes;
 mod registry;
 mod rewrite;
+mod setup;
+mod status;
 mod tee;
 mod tracking;
 mod utils;
@@ -23,7 +38,7 @@ struct Cli {
     verbose: bool,
 
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
@@ -35,8 +50,8 @@ enum Commands {
     },
     /// Show token savings analytics dashboard
     Gain {
-        #[arg(long, help = "Current project only")]
-        project: bool,
+        #[arg(long, help = "Filter by project (path or name; no value = current dir)", num_args = 0..=1, default_missing_value = ".")]
+        project: Option<String>,
         #[arg(long, help = "Show recent command history")]
         history: bool,
         #[arg(long, help = "Daily breakdown (last 30 days)")]
@@ -55,12 +70,65 @@ enum Commands {
         #[arg(long, help = "Output format (json)")]
         format: Option<String>,
     },
-    /// Review captured learn data (enable capture with TPF_LEARN=1)
-    Learn,
-    /// Install TPF adapters for LLM tools [Phase 2]
-    Init,
-    /// Remove TPF adapters [Phase 2]
-    Uninstall,
+    /// Toggle learn mode or review captured data
+    Learn {
+        /// "on", "off", or omit to toggle interactively
+        action: Option<String>,
+    },
+    /// Install TPF adapters for LLM tools
+    Init {
+        #[arg(long, help = "Tool to set up (claude/gemini/codex/all)")]
+        tool: Option<String>,
+    },
+    /// Remove TPF adapters
+    Uninstall {
+        #[arg(long, help = "Tool to remove (claude/gemini/codex/all)")]
+        tool: Option<String>,
+    },
+    /// Analyze tracking data and suggest filter recipes
+    Analyze {
+        #[arg(long, help = "Use Claude AI to suggest recipes")]
+        ai: bool,
+        #[arg(long, help = "Save suggested recipes to disk")]
+        save: bool,
+        #[arg(long, help = "Run command live, show before/after with active recipes")]
+        live_test: Option<String>,
+        #[arg(long, help = "Test recipes against learn samples (no execution)")]
+        dry_run: Option<String>,
+        #[arg(long, help = "Filter by command pattern")]
+        cmd: Option<String>,
+        #[arg(long, help = "Filter by project", num_args = 0..=1, default_missing_value = ".")]
+        project: Option<String>,
+        #[arg(long, help = "Domain context and guidance for AI recipe generation")]
+        prompt: Option<String>,
+        #[arg(
+            long,
+            help = "Claude model to use (e.g. opus, sonnet, claude-opus-4-6)",
+            default_value = "opus"
+        )]
+        model: String,
+    },
+    /// List active recipes (with --validate to check all regex patterns)
+    Recipes {
+        #[arg(long, help = "Validate all recipe regex patterns")]
+        validate: bool,
+    },
+    /// Install a recipe from stdin (used by AI-assisted recipe generation)
+    #[command(name = "recipe-install")]
+    RecipeInstall {
+        #[arg(long, help = "Project name for the recipe file")]
+        project: Option<String>,
+        #[arg(
+            long,
+            help = "Output filename (default: derived from project or recipe name)"
+        )]
+        filename: Option<String>,
+    },
+    /// Run a shell pipeline with TPF filtering and tracking
+    Exec {
+        #[arg(trailing_var_arg = true, required = true)]
+        args: Vec<String>,
+    },
     /// Run any command with TPF filtering and tracking
     #[command(external_subcommand)]
     External(Vec<OsString>),
@@ -70,11 +138,12 @@ fn main() {
     let cli = Cli::parse();
 
     let result = match cli.command {
-        Commands::Rewrite { args } => {
+        None => status::run(),
+        Some(Commands::Rewrite { args }) => {
             let cmd = args.join(" ");
             rewrite::run(&cmd)
         }
-        Commands::Gain {
+        Some(Commands::Gain {
             project,
             history,
             daily,
@@ -83,12 +152,12 @@ fn main() {
             all,
             tool,
             format,
-        } => {
+        }) => {
             let config = config::Config::load().unwrap_or_default();
             let db_path = config.resolve_db_path();
             gain::run(
                 &db_path,
-                project,
+                project.clone(),
                 history || all,
                 daily || all,
                 weekly || all,
@@ -99,16 +168,29 @@ fn main() {
                 config.tracking.history_days,
             )
         }
-        Commands::Learn => learn::show(),
-        Commands::Init => {
-            println!("Coming in Phase 2. See DESIGN.md for planned features.");
+        Some(Commands::Learn { action }) => handle_learn(action),
+        Some(Commands::Analyze {
+            ai,
+            save,
+            live_test,
+            dry_run,
+            cmd,
+            project,
+            prompt,
+            model,
+        }) => analyze::run(ai, save, live_test, dry_run, cmd, project, prompt, model),
+        Some(Commands::Recipes { validate }) => {
+            let book = recipes::RecipeBook::load();
+            book.show(validate);
             Ok(())
         }
-        Commands::Uninstall => {
-            println!("Coming in Phase 2. See DESIGN.md for planned features.");
-            Ok(())
+        Some(Commands::RecipeInstall { project, filename }) => {
+            recipes::install_from_stdin(project, filename)
         }
-        Commands::External(args) => execute_filtered(args, cli.verbose),
+        Some(Commands::Init { tool }) => setup::init(tool),
+        Some(Commands::Uninstall { tool }) => setup::uninstall(tool),
+        Some(Commands::Exec { args }) => execute_shell_pipeline(args, cli.verbose),
+        Some(Commands::External(args)) => execute_filtered(args, cli.verbose),
     };
 
     if let Err(e) = result {
@@ -117,43 +199,101 @@ fn main() {
     }
 }
 
-fn execute_filtered(args: Vec<OsString>, verbose: bool) -> Result<()> {
-    // 1. Convert OsString to String
-    let str_args: Vec<String> = args
-        .iter()
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
-    if str_args.is_empty() {
-        anyhow::bail!("No command provided");
+fn handle_learn(action: Option<String>) -> Result<()> {
+    match action.as_deref() {
+        Some("on") => {
+            config::Config::set_learn_enabled(true)?;
+            println!("Learn mode: {}", colored::Colorize::green("ON"));
+            println!("Raw command output will be saved to ~/.local/share/tpf/learn/");
+            Ok(())
+        }
+        Some("off") => {
+            config::Config::set_learn_enabled(false)?;
+            println!("Learn mode: {}", colored::Colorize::dimmed("OFF"));
+            Ok(())
+        }
+        Some(other) => {
+            anyhow::bail!(
+                "Unknown action: '{}'. Use: tpf learn on, tpf learn off, or tpf learn",
+                other
+            );
+        }
+        None => {
+            // Interactive toggle: space toggles, enter saves
+            let config = config::Config::load().unwrap_or_default();
+            let current = config.learn.enabled;
+            let items = ["ON", "OFF"];
+            let default = if current { 0 } else { 1 };
+
+            let selection = dialoguer::Select::new()
+                .with_prompt("Learn mode (space to select, enter to save)")
+                .items(&items)
+                .default(default)
+                .interact()?;
+
+            let enabled = selection == 0;
+            config::Config::set_learn_enabled(enabled)?;
+            if enabled {
+                println!("Learn mode: {}", colored::Colorize::green("ON"));
+                println!("Raw command output will be saved to ~/.local/share/tpf/learn/");
+            } else {
+                println!("Learn mode: {}", colored::Colorize::dimmed("OFF"));
+            }
+            Ok(())
+        }
+    }
+}
+
+struct ExecutionResult {
+    full_cmd: String,
+    classify_cmd: String,
+    tpf_cmd: String,
+    raw: String,
+    exit_code: i32,
+    slug: String,
+    piped: bool,
+}
+
+/// Pipe input through a shell command, returning (output, exit_code).
+fn pipe_through(input: &str, pipe_cmd: &str) -> Result<(String, i32)> {
+    use std::io::Write;
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", pipe_cmd])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .with_context(|| format!("Failed to spawn pipe: {}", pipe_cmd))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        // Write in a thread to avoid deadlock if pipe command's buffer fills
+        let input_bytes = input.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&input_bytes);
+        });
     }
 
-    // 2. Split command and args
-    let cmd_name = &str_args[0];
-    let cmd_args: Vec<&str> = str_args[1..].iter().map(|s| s.as_str()).collect();
-    let full_cmd = str_args.join(" ");
+    let output = child
+        .wait_with_output()
+        .with_context(|| format!("Failed to wait on pipe: {}", pipe_cmd))?;
 
-    // 3. Load config
-    let config = config::Config::load().unwrap_or_default();
-    let db_path = config.resolve_db_path();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let code = output.status.code().unwrap_or(-1);
 
-    // 4. Classify
-    let classification = registry::classify_command(&full_cmd);
+    // Combine pipe's stderr with its stdout (stderr first, same as normal path)
+    let combined = if !stderr.is_empty() && !stdout.is_empty() {
+        format!("{}\n{}", stderr, stdout)
+    } else if !stderr.is_empty() {
+        stderr
+    } else {
+        stdout
+    };
 
-    if verbose {
-        eprintln!(
-            "tpf: command={:?} classification={:?}",
-            full_cmd, classification
-        );
-    }
+    Ok((combined, code))
+}
 
-    // 5. Start timer
-    let timer = tracking::TimedExecution::start();
-
-    // 6. Execute real command
-    let (stdout, stderr, exit_code) = utils::execute_command(cmd_name, &cmd_args)
-        .with_context(|| format!("Failed to execute: {}", full_cmd))?;
-
-    // 7. Combine output (stderr first), cap at 5MB to prevent OOM
+fn combine_output(stdout: String, stderr: String) -> String {
     const MAX_OUTPUT_SIZE: usize = 5 * 1024 * 1024;
     let mut raw = if !stderr.is_empty() && !stdout.is_empty() {
         format!("{}\n{}", stderr, stdout)
@@ -163,7 +303,6 @@ fn execute_filtered(args: Vec<OsString>, verbose: bool) -> Result<()> {
         stdout
     };
     if raw.len() > MAX_OUTPUT_SIZE {
-        // Find a safe UTF-8 boundary
         let mut end = MAX_OUTPUT_SIZE;
         while end > 0 && !raw.is_char_boundary(end) {
             end -= 1;
@@ -171,28 +310,36 @@ fn execute_filtered(args: Vec<OsString>, verbose: bool) -> Result<()> {
         raw.truncate(end);
         raw.push_str("\n... (output truncated at 5MB by tpf)");
     }
+    raw
+}
 
-    // 8. Apply filter or passthrough
-    let (filtered, filter_type) = match classification {
-        registry::Classification::Supported { ref category } => {
-            let f = registry::apply_filter(category, &full_cmd, &raw);
-            (f, "stub")
-        }
-        _ => (raw.clone(), "passthrough"),
+fn process_output(
+    result: ExecutionResult,
+    timer: tracking::TimedExecution,
+    config: &config::Config,
+    recipe_book: &recipes::RecipeBook,
+    verbose: bool,
+) -> Result<()> {
+    let project_path = utils::resolve_project_root();
+
+    // When piped (TPF_PIPE), the agent already shaped the output — skip recipe filtering
+    let (filtered, filter_type) = if result.piped {
+        (result.raw.clone(), "piped".to_string())
+    } else {
+        registry::filter_output(
+            &result.classify_cmd,
+            &result.raw,
+            recipe_book,
+            &project_path,
+        )
     };
 
-    // 9. Tee on failure
-    let slug: String = cmd_name
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { '_' })
-        .collect();
-    let hint = if exit_code != 0 {
-        tee::tee_and_hint(&raw, &slug, exit_code, &config.tee)
+    let hint = if result.exit_code != 0 {
+        tee::tee_and_hint(&result.raw, &result.slug, result.exit_code, &config.tee)
     } else {
         None
     };
 
-    // 10. Print output
     if !filtered.is_empty() {
         print!("{}", filtered);
         if !filtered.ends_with('\n') {
@@ -204,7 +351,7 @@ fn execute_filtered(args: Vec<OsString>, verbose: bool) -> Result<()> {
     }
 
     if verbose {
-        let input_tokens = utils::estimate_tokens(&raw);
+        let input_tokens = utils::estimate_tokens(&result.raw);
         let output_tokens = utils::estimate_tokens(&filtered);
         let saved = input_tokens.saturating_sub(output_tokens);
         let pct = if input_tokens > 0 {
@@ -218,33 +365,174 @@ fn execute_filtered(args: Vec<OsString>, verbose: bool) -> Result<()> {
         );
     }
 
-    // 11. Learn capture (if TPF_LEARN=1)
-    if learn::is_active() {
-        learn::capture(&full_cmd, &raw, &filtered, filter_type, exit_code);
+    if learn::is_active_with_config(config) {
+        learn::capture(
+            &result.full_cmd,
+            &result.raw,
+            &filtered,
+            &filter_type,
+            result.exit_code,
+        );
     }
 
-    // 12. Track (if enabled in config)
     if !config.tracking.enabled {
-        if exit_code != 0 {
-            std::process::exit(exit_code);
+        if result.exit_code != 0 {
+            std::process::exit(result.exit_code);
         }
         return Ok(());
     }
-    let tpf_cmd = format!("tpf {}", full_cmd);
+    let db_path = config.resolve_db_path();
     timer.track(
         &db_path,
-        &full_cmd,
-        &tpf_cmd,
-        &raw,
+        &result.full_cmd,
+        &result.tpf_cmd,
+        &result.raw,
         &filtered,
-        filter_type,
+        &filter_type,
         config.tracking.history_days,
     );
 
-    // 12. Propagate exit code
-    if exit_code != 0 {
-        std::process::exit(exit_code);
+    if result.exit_code != 0 {
+        std::process::exit(result.exit_code);
     }
 
     Ok(())
+}
+
+fn execute_filtered(args: Vec<OsString>, verbose: bool) -> Result<()> {
+    let str_args: Vec<String> = args
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if str_args.is_empty() {
+        anyhow::bail!("No command provided");
+    }
+
+    let cmd_name = &str_args[0];
+    let cmd_args: Vec<&str> = str_args[1..].iter().map(|s| s.as_str()).collect();
+    let full_cmd = str_args.join(" ");
+    let pipe_cmd = std::env::var("TPF_PIPE").ok().filter(|s| !s.is_empty());
+    // Clear so it doesn't leak to the child command
+    std::env::remove_var("TPF_PIPE");
+
+    let config = config::Config::load().unwrap_or_default();
+    let recipe_book = recipes::RecipeBook::load();
+
+    if verbose {
+        let classification = registry::classify_command(&full_cmd);
+        eprintln!(
+            "tpf: command={:?} classification={:?}",
+            full_cmd, classification
+        );
+        if let Some(ref p) = pipe_cmd {
+            eprintln!("tpf: pipe={:?}", p);
+        }
+        if !recipe_book.is_empty() {
+            eprintln!("tpf: {} recipes loaded", recipe_book.list().len());
+        }
+        for w in &recipe_book.warnings {
+            eprintln!("tpf: recipe warning: {}", w);
+        }
+    }
+
+    let timer = tracking::TimedExecution::start();
+
+    // Run the command with exact argv
+    let (stdout, stderr, exit_code) = utils::execute_command(cmd_name, &cmd_args)
+        .with_context(|| format!("Failed to execute: {}", full_cmd))?;
+
+    // If TPF_PIPE is set, pipe combined output through the pipe command
+    let (final_output, pipe_exit_code) = if let Some(ref pipe) = pipe_cmd {
+        let combined = combine_output(stdout, stderr);
+        pipe_through(&combined, pipe)?
+    } else {
+        let code = exit_code;
+        (combine_output(stdout, stderr), code)
+    };
+
+    // Use pipe exit code if piped, otherwise original
+    let final_exit_code = if pipe_cmd.is_some() {
+        pipe_exit_code
+    } else {
+        exit_code
+    };
+
+    let slug: String = cmd_name
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+        .collect();
+
+    // For tracking: full_cmd includes the pipe for accurate pipeline_pattern
+    let tracking_cmd = if let Some(ref pipe) = pipe_cmd {
+        format!("{} | {}", full_cmd, pipe)
+    } else {
+        full_cmd.clone()
+    };
+
+    let result = ExecutionResult {
+        tpf_cmd: if pipe_cmd.is_some() {
+            format!(
+                "TPF_PIPE={} tpf {}",
+                utils::shell_quote(pipe_cmd.as_ref().unwrap()),
+                full_cmd
+            )
+        } else {
+            format!("tpf {}", full_cmd)
+        },
+        classify_cmd: full_cmd,
+        full_cmd: tracking_cmd,
+        raw: final_output,
+        exit_code: final_exit_code,
+        slug,
+        piped: pipe_cmd.is_some(),
+    };
+
+    process_output(result, timer, &config, &recipe_book, verbose)
+}
+
+fn execute_shell_pipeline(args: Vec<String>, verbose: bool) -> Result<()> {
+    let full_cmd = args.join(" ");
+    if full_cmd.is_empty() {
+        anyhow::bail!("No command provided");
+    }
+
+    let classify_cmd = utils::extract_first_pipe_segment(&full_cmd).to_string();
+
+    let config = config::Config::load().unwrap_or_default();
+    let recipe_book = recipes::RecipeBook::load();
+
+    if verbose {
+        let classification = registry::classify_command(&classify_cmd);
+        eprintln!(
+            "tpf exec: cmd={:?} classify={:?} classification={:?}",
+            full_cmd, classify_cmd, classification
+        );
+        if !recipe_book.is_empty() {
+            eprintln!("tpf: {} recipes loaded", recipe_book.list().len());
+        }
+    }
+
+    let timer = tracking::TimedExecution::start();
+    let (stdout, stderr, exit_code) = utils::execute_command("sh", &["-c", &full_cmd])
+        .with_context(|| format!("Failed to execute pipeline: {}", full_cmd))?;
+
+    let slug: String = classify_cmd
+        .split_whitespace()
+        .next()
+        .unwrap_or("cmd")
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '_' })
+        .collect();
+
+    let result = ExecutionResult {
+        tpf_cmd: format!("tpf exec {}", utils::shell_quote(&full_cmd)),
+        classify_cmd,
+        full_cmd,
+        raw: combine_output(stdout, stderr),
+        exit_code,
+        slug,
+        piped: true, // exec runs a full pipeline — skip recipe filtering
+    };
+
+    process_output(result, timer, &config, &recipe_book, verbose)
 }

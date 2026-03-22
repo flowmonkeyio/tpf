@@ -1,3 +1,8 @@
+//! Configuration loading from `~/.config/tpf/config.toml`.
+//!
+//! All fields have serde defaults — tpf works with no config file.
+//! Database path resolution: `TPF_DB_PATH` env > config > `~/.local/share/tpf/tracking.db`.
+
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -29,6 +34,14 @@ pub struct Config {
     pub tee: TeeConfig,
     #[serde(default)]
     pub hooks: HooksConfig,
+    #[serde(default)]
+    pub learn: LearnConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct LearnConfig {
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -65,6 +78,7 @@ impl Default for Config {
             tracking: TrackingConfig::default(),
             tee: TeeConfig::default(),
             hooks: HooksConfig::default(),
+            learn: LearnConfig::default(),
         }
     }
 }
@@ -124,6 +138,69 @@ impl Config {
             return db_path.clone();
         }
         Self::default_db_path()
+    }
+
+    pub fn set_learn_enabled(enabled: bool) -> Result<()> {
+        let config_path =
+            Self::config_path().context("Cannot determine home directory for config")?;
+        if let Some(parent) = config_path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("Failed to create config dir: {}", parent.display()))?;
+        }
+
+        let content = if config_path.exists() {
+            std::fs::read_to_string(&config_path)
+                .with_context(|| format!("Failed to read: {}", config_path.display()))?
+        } else {
+            String::new()
+        };
+
+        let val = if enabled { "true" } else { "false" };
+        let new_content = if content.contains("[learn]") {
+            // Replace existing enabled line under [learn], or add it
+            let mut result = String::new();
+            let mut in_learn = false;
+            let mut replaced = false;
+            for line in content.lines() {
+                if line.trim() == "[learn]" {
+                    in_learn = true;
+                    result.push_str(line);
+                    result.push('\n');
+                    continue;
+                }
+                if in_learn && line.trim_start().starts_with("enabled") {
+                    result.push_str(&format!("enabled = {}\n", val));
+                    replaced = true;
+                    in_learn = false;
+                    continue;
+                }
+                if in_learn && (line.starts_with('[') || line.trim().is_empty()) {
+                    // Reached next section or blank line without finding enabled
+                    if !replaced {
+                        result.push_str(&format!("enabled = {}\n", val));
+                        replaced = true;
+                    }
+                    in_learn = false;
+                }
+                result.push_str(line);
+                result.push('\n');
+            }
+            if in_learn && !replaced {
+                result.push_str(&format!("enabled = {}\n", val));
+            }
+            result
+        } else {
+            let mut result = content.clone();
+            if !result.is_empty() && !result.ends_with('\n') {
+                result.push('\n');
+            }
+            result.push_str(&format!("\n[learn]\nenabled = {}\n", val));
+            result
+        };
+
+        std::fs::write(&config_path, &new_content)
+            .with_context(|| format!("Failed to write: {}", config_path.display()))?;
+        Ok(())
     }
 
     fn config_path() -> Option<PathBuf> {

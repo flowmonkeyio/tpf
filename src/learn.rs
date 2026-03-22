@@ -1,4 +1,10 @@
-use anyhow::Result;
+//! Learn mode — silently captures raw and filtered output to disk for recipe development.
+//!
+//! Each command gets its own directory under `~/.local/share/tpf/learn/<slug>/`
+//! with `meta.json` (invocation stats) and timestamped raw/filtered text files.
+//! Activated via `tpf learn on` (config) or `TPF_LEARN=1` (env).
+
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -36,14 +42,15 @@ fn command_slug(cmd: &str) -> String {
         .collect()
 }
 
-pub fn is_active() -> bool {
+pub fn is_active_with_config(config: &crate::config::Config) -> bool {
     use std::sync::atomic::{AtomicBool, Ordering};
     static WARNED: AtomicBool = AtomicBool::new(false);
 
-    let active = std::env::var("TPF_LEARN").unwrap_or_default() == "1";
-    if active && !WARNED.swap(true, Ordering::Relaxed) {
-        eprintln!("tpf: learn mode active — raw command output (which may include secrets) will be saved to ~/.local/share/tpf/learn/");
-    }
+    let env_override = std::env::var("TPF_LEARN").unwrap_or_default() == "1";
+    let config_enabled = config.learn.enabled;
+    let active = env_override || config_enabled;
+
+    // Silently active — no banner noise
     active
 }
 
@@ -174,11 +181,6 @@ fn try_capture(
         let _ = std::fs::set_permissions(&meta_path, std::fs::Permissions::from_mode(0o600));
     }
 
-    eprintln!(
-        "tpf: learn: {} → {}/{} ({} in, {} out, {:.1}%)",
-        command, slug, raw_file, input_tokens, output_tokens, pct
-    );
-
     Ok(())
 }
 
@@ -205,70 +207,98 @@ fn rotate_raw_files(cmd_dir: &Path, meta: &mut Meta) {
     }
 }
 
-/// Show summary of all captured learn data
-pub fn show() -> Result<()> {
+/// A learn sample with content and its file path on disk.
+pub struct LearnSample {
+    pub full_command: String,
+    pub content: String,
+    pub raw_path: String,
+    pub filtered_path: String,
+    pub tokens: usize,
+}
+
+/// Find raw output samples matching a command pattern.
+/// Searches all learn dirs, checks captures[].full_command against the pattern regex.
+/// Returns up to `limit` samples as (full_command, raw_output_content).
+pub fn find_samples(cmd_pattern: &str, limit: usize) -> Vec<(String, String)> {
+    find_samples_detailed(cmd_pattern, limit)
+        .into_iter()
+        .map(|s| (s.full_command, s.content))
+        .collect()
+}
+
+/// Like find_samples but returns full metadata including file paths.
+pub fn find_samples_detailed(cmd_pattern: &str, limit: usize) -> Vec<LearnSample> {
+    find_samples_inner(cmd_pattern, limit).unwrap_or_default()
+}
+
+fn find_samples_inner(cmd_pattern: &str, limit: usize) -> Result<Vec<LearnSample>> {
     let base = learn_dir().ok_or_else(|| anyhow::anyhow!("no home dir"))?;
-
     if !base.exists() {
-        println!("No learn data yet. Enable: TPF_LEARN=1 tpf <command>");
-        return Ok(());
+        return Ok(Vec::new());
     }
 
-    let mut cmd_dirs: Vec<_> = std::fs::read_dir(&base)?
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().is_dir())
-        .collect();
-    cmd_dirs.sort_by_key(|e| e.file_name());
+    let re = regex::Regex::new(cmd_pattern)
+        .with_context(|| format!("Invalid sample search pattern: {}", cmd_pattern))?;
 
-    if cmd_dirs.is_empty() {
-        println!("No learn data yet. Enable: TPF_LEARN=1 tpf <command>");
-        return Ok(());
-    }
+    let mut results = Vec::new();
 
-    println!("Learn data: {}\n", base.display());
-    println!(
-        "  {:25} {:>6} {:>10} {:>10} {:>10} {:>7}",
-        "COMMAND", "RUNS", "AVG IN", "AVG OUT", "AVG SAVED", "AVG %"
-    );
-    println!("  {}", "-".repeat(75));
+    let dirs = std::fs::read_dir(&base)?;
+    for entry in dirs.flatten() {
+        if !entry.path().is_dir() {
+            continue;
+        }
 
-    for entry in &cmd_dirs {
         let meta_path = entry.path().join("meta.json");
-        if let Ok(content) = std::fs::read_to_string(&meta_path) {
-            if let Ok(meta) = serde_json::from_str::<Meta>(&content) {
-                let n = meta.total_invocations;
-                if n == 0 {
-                    continue;
+        let content = match std::fs::read_to_string(&meta_path) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+
+        let meta: Meta = match serde_json::from_str(&content) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+
+        for capture in meta.captures.iter().rev() {
+            if !re.is_match(&capture.full_command) {
+                continue;
+            }
+
+            let raw_path = entry.path().join(&capture.raw_file);
+            let filtered_path = entry.path().join(&capture.filtered_file);
+            let raw_content = match std::fs::read_to_string(&raw_path) {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
+
+            let tokens = crate::utils::estimate_tokens(&raw_content);
+
+            // Truncate content for embedding, but keep full path for file access
+            let truncated = if raw_content.len() > 4000 {
+                let mut end = 4000;
+                while end > 0 && !raw_content.is_char_boundary(end) {
+                    end -= 1;
                 }
-                let (avg_in, avg_out, avg_saved, avg_pct) = if meta.captures.is_empty() {
-                    (0, 0, 0, 0.0)
-                } else {
-                    let c = &meta.captures;
-                    let sum_in: usize = c.iter().map(|e| e.input_tokens).sum();
-                    let sum_out: usize = c.iter().map(|e| e.output_tokens).sum();
-                    let sum_saved: usize = c.iter().map(|e| e.saved_tokens).sum();
-                    let sum_pct: f64 = c.iter().map(|e| e.savings_pct).sum();
-                    let len = c.len();
-                    (
-                        sum_in / len,
-                        sum_out / len,
-                        sum_saved / len,
-                        sum_pct / len as f64,
-                    )
-                };
-                println!(
-                    "  {:25} {:>6} {:>10} {:>10} {:>10} {:>6.1}%",
-                    meta.command_pattern, n, avg_in, avg_out, avg_saved, avg_pct
-                );
+                format!("{}... (truncated)", &raw_content[..end])
+            } else {
+                raw_content
+            };
+
+            results.push(LearnSample {
+                full_command: capture.full_command.clone(),
+                content: truncated,
+                raw_path: raw_path.to_string_lossy().into_owned(),
+                filtered_path: filtered_path.to_string_lossy().into_owned(),
+                tokens,
+            });
+
+            if results.len() >= limit {
+                return Ok(results);
             }
         }
     }
 
-    println!("\nBrowse: ls {}/{{command_dir}}/", base.display());
-    println!("Raw:    cat {}/{{command_dir}}/*_raw.txt", base.display());
-    println!("Clear:  rm -rf {}", base.display());
-
-    Ok(())
+    Ok(results)
 }
 
 #[cfg(test)]
@@ -286,12 +316,24 @@ mod tests {
     }
 
     #[test]
-    fn test_is_active() {
+    fn test_is_active_with_config() {
         let prev = std::env::var("TPF_LEARN").ok();
+
+        // Neither env nor config → inactive
         std::env::remove_var("TPF_LEARN");
-        assert!(!is_active());
+        let mut config = crate::config::Config::default();
+        assert!(!is_active_with_config(&config));
+
+        // Config enabled → active
+        config.learn.enabled = true;
+        assert!(is_active_with_config(&config));
+
+        // Env override → active even with config off
+        config.learn.enabled = false;
         std::env::set_var("TPF_LEARN", "1");
-        assert!(is_active());
+        assert!(is_active_with_config(&config));
+
+        // Restore
         std::env::remove_var("TPF_LEARN");
         if let Some(v) = prev {
             std::env::set_var("TPF_LEARN", v);

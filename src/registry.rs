@@ -1,6 +1,12 @@
+//! Command classification, stub filters, and the rewrite engine.
+//!
+//! Three-tier classification: Supported (stub filter), Unsupported (passthrough), Ignored (never rewritten).
+//! Rewrite handles chains (`&&`, `;`), pipelines (`|` via `TPF_PIPE`), env prefixes, and sudo.
+
 use lazy_static::lazy_static;
 use regex::{Regex, RegexSet};
 
+use crate::recipes::RecipeBook;
 use crate::utils::strip_ansi;
 
 lazy_static! {
@@ -65,6 +71,30 @@ pub fn apply_filter(category: &str, _cmd: &str, output: &str) -> String {
     }
 }
 
+/// The brain's unified filter decision: recipe > stub > passthrough.
+/// Returns (filtered_output, filter_type_string).
+pub fn filter_output(
+    cmd: &str,
+    output: &str,
+    recipes: &RecipeBook,
+    project: &str,
+) -> (String, String) {
+    // 1. Check recipes (more specific, learned knowledge)
+    if let Some(recipe) = recipes.find(cmd, project) {
+        let filtered = recipe.apply(output);
+        return (filtered, format!("recipe:{}", recipe.name));
+    }
+
+    // 2. Check hardcoded stubs (generic knowledge)
+    let classification = classify_command(cmd);
+    match classification {
+        Classification::Supported { ref category } => {
+            (apply_filter(category, cmd, output), "stub".to_string())
+        }
+        _ => (output.to_string(), "passthrough".to_string()),
+    }
+}
+
 pub fn rewrite_command(cmd: &str, excluded: &[String]) -> Option<String> {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
@@ -76,17 +106,95 @@ pub fn rewrite_command(cmd: &str, excluded: &[String]) -> Option<String> {
         return None;
     }
 
-    // Skip compound commands
-    if has_shell_operators(trimmed) {
+    // Reject dangerous operators (||, >, <, `, lone &, $())
+    // Note: && and ; are handled by chain splitting below
+    if has_dangerous_operators(trimmed) {
+        return None;
+    }
+
+    // Split on && and ; (quote-aware)
+    let chain = split_chain(trimmed);
+
+    // Single segment (no && or ;) — use pipeline rewrite directly
+    if chain.len() == 1 {
+        return rewrite_pipeline(trimmed, excluded);
+    }
+
+    // Multi-segment: rewrite each independently, pass through unrewritable ones
+    let mut any_rewritten = false;
+    let mut parts: Vec<String> = Vec::new();
+
+    for (segment, _) in &chain {
+        let seg = segment.trim();
+        if seg.is_empty() {
+            parts.push(String::new());
+            continue;
+        }
+        match rewrite_pipeline(seg, excluded) {
+            Some(r) => {
+                any_rewritten = true;
+                parts.push(r);
+            }
+            None => parts.push(seg.to_string()),
+        }
+    }
+
+    if !any_rewritten {
+        return None;
+    }
+
+    // Reassemble with separators
+    let mut result = parts[0].clone();
+    for i in 1..parts.len() {
+        let sep = chain[i - 1].1;
+        result.push_str(&format!(" {} ", sep));
+        result.push_str(&parts[i]);
+    }
+
+    Some(result)
+}
+
+/// Rewrite a single pipeline (may contain `|` but no `&&`/`;`).
+/// Single commands: direct rewrite (`tpf git status`).
+/// Piped commands: `TPF_PIPE` env var for exact argv on first command,
+/// falling back to `tpf exec` for sudo (which resets env).
+fn rewrite_pipeline(cmd: &str, excluded: &[String]) -> Option<String> {
+    let segments = split_pipeline(cmd);
+    let first = segments[0].trim();
+
+    rewrite_single(first, excluded)?; // Gate: first segment must be rewritable
+
+    if segments.len() == 1 {
+        rewrite_single(first, excluded) // No pipes — direct path
+    } else {
+        let rest: Vec<&str> = segments[1..].iter().map(|s| s.trim()).collect();
+        let pipe_cmd = rest.join(" | ");
+        let rewritten_first = rewrite_single(first, excluded)?;
+
+        // sudo resets env vars — fall back to exec for sudo + pipe
+        if first.starts_with("sudo ") || first == "sudo" {
+            Some(format!("tpf exec {}", crate::utils::shell_quote(cmd)))
+        } else {
+            Some(format!(
+                "TPF_PIPE={} {}",
+                crate::utils::shell_quote(&pipe_cmd),
+                rewritten_first
+            ))
+        }
+    }
+}
+
+fn rewrite_single(cmd: &str, excluded: &[String]) -> Option<String> {
+    if cmd.is_empty() {
         return None;
     }
 
     // Strip env prefix for classification, but preserve it for the rewrite
-    let stripped = strip_env_prefix(trimmed);
+    let stripped = strip_env_prefix(cmd);
     if stripped.is_empty() {
         return None;
     }
-    let prefix = &trimmed[..trimmed.len() - stripped.len()];
+    let prefix = &cmd[..cmd.len() - stripped.len()];
 
     let first_word = stripped.split_whitespace().next().unwrap_or("");
 
@@ -100,20 +208,17 @@ pub fn rewrite_command(cmd: &str, excluded: &[String]) -> Option<String> {
         return None;
     }
 
-    // Classify on stripped command, but rewrite preserves the prefix
-    match classify_command(stripped) {
-        Classification::Supported { .. } => {
-            if prefix.is_empty() {
-                Some(format!("tpf {}", stripped))
-            } else {
-                Some(format!("{}tpf {}", prefix, stripped))
-            }
-        }
-        _ => None,
+    if prefix.is_empty() {
+        Some(format!("tpf {}", stripped))
+    } else {
+        Some(format!("{}tpf {}", prefix, stripped))
     }
 }
 
-fn has_shell_operators(cmd: &str) -> bool {
+/// Check for shell operators that are too dangerous to rewrite.
+/// Rejects: ||, >, <, `, lone & (background), $()
+/// Does NOT reject: && and ; (handled by split_chain)
+fn has_dangerous_operators(cmd: &str) -> bool {
     let mut in_single_quote = false;
     let mut in_double_quote = false;
     let chars: Vec<char> = cmd.chars().collect();
@@ -140,18 +245,125 @@ fn has_shell_operators(cmd: &str) -> bool {
         }
 
         match c {
-            '|' => return true,
-            ';' => return true,
+            '|' if i + 1 < len && chars[i + 1] == '|' => return true,
+            '>' if i > 0
+                && chars[i - 1].is_ascii_digit()
+                && i + 2 < len
+                && chars[i + 1] == '&'
+                && chars[i + 2].is_ascii_digit() =>
+            {
+                // fd duplication like 2>&1 — safe, skip
+                i += 3;
+                continue;
+            }
             '>' => return true,
             '<' => return true,
             '`' => return true,
-            '&' if i + 1 < len && chars[i + 1] == '&' => return true,
+            '&' if i + 1 < len && chars[i + 1] == '&' => {
+                // && is handled by chain splitting, skip both chars
+                i += 2;
+                continue;
+            }
+            '&' => return true, // lone & (background) is still dangerous
             '$' if i + 1 < len && chars[i + 1] == '(' => return true,
             _ => {}
         }
         i += 1;
     }
     false
+}
+
+/// Split a command on unquoted `&&` and `;` operators.
+/// Returns Vec of (segment, separator) where separator is "&&", ";", or "" for the last.
+fn split_chain(cmd: &str) -> Vec<(&str, &str)> {
+    let mut segments = Vec::new();
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let bytes = cmd.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut last_split = 0;
+
+    while i < len {
+        let c = bytes[i];
+
+        if c == b'\'' && !in_double_quote {
+            in_single_quote = !in_single_quote;
+            i += 1;
+            continue;
+        }
+        if c == b'"' && !in_single_quote {
+            in_double_quote = !in_double_quote;
+            i += 1;
+            continue;
+        }
+
+        if in_single_quote || in_double_quote {
+            i += 1;
+            continue;
+        }
+
+        if c == b'&' && i + 1 < len && bytes[i + 1] == b'&' {
+            segments.push((&cmd[last_split..i], "&&"));
+            last_split = i + 2;
+            i += 2;
+            continue;
+        }
+        if c == b';' {
+            segments.push((&cmd[last_split..i], ";"));
+            last_split = i + 1;
+            i += 1;
+            continue;
+        }
+
+        i += 1;
+    }
+    segments.push((&cmd[last_split..], ""));
+    segments
+}
+
+fn split_pipeline(cmd: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let bytes = cmd.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut last_split = 0;
+
+    while i < len {
+        let c = bytes[i];
+
+        if c == b'\'' && !in_double_quote {
+            in_single_quote = !in_single_quote;
+            i += 1;
+            continue;
+        }
+        if c == b'"' && !in_single_quote {
+            in_double_quote = !in_double_quote;
+            i += 1;
+            continue;
+        }
+
+        if in_single_quote || in_double_quote {
+            i += 1;
+            continue;
+        }
+
+        if c == b'|' {
+            if i + 1 < len && bytes[i + 1] == b'|' {
+                // || — skip both (shouldn't reach here, has_non_pipe_operators catches it)
+                i += 2;
+                continue;
+            }
+            segments.push(&cmd[last_split..i]);
+            last_split = i + 1;
+        }
+
+        i += 1;
+    }
+    segments.push(&cmd[last_split..]);
+    segments
 }
 
 fn strip_env_prefix(cmd: &str) -> &str {
@@ -343,7 +555,61 @@ mod tests {
 
     #[test]
     fn test_rewrite_pipe() {
-        assert_eq!(rewrite_command("git log | head", &[]), None);
+        assert_eq!(
+            rewrite_command("git log | head", &[]),
+            Some("TPF_PIPE='head' tpf git log".to_string())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_multi_pipe() {
+        assert_eq!(
+            rewrite_command("git log | grep main | head", &[]),
+            Some("TPF_PIPE='grep main | head' tpf git log".to_string())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_env_prefix_pipe() {
+        assert_eq!(
+            rewrite_command("GIT_PAGER=cat git log | head", &[]),
+            Some("TPF_PIPE='head' GIT_PAGER=cat tpf git log".to_string())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_sudo_pipe() {
+        // sudo resets env — falls back to exec
+        assert_eq!(
+            rewrite_command("sudo git log | head", &[]),
+            Some("tpf exec 'sudo git log | head'".to_string())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_ignored_first_pipe() {
+        assert_eq!(rewrite_command("echo hello | wc", &[]), None);
+    }
+
+    #[test]
+    fn test_rewrite_or() {
+        assert_eq!(rewrite_command("git log || echo fail", &[]), None);
+    }
+
+    #[test]
+    fn test_rewrite_pipe_in_quotes() {
+        assert_eq!(
+            rewrite_command("git log --format='%H | %s' | head", &[]),
+            Some("TPF_PIPE='head' tpf git log --format='%H | %s'".to_string())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_chain_with_pipe() {
+        assert_eq!(
+            rewrite_command("git log | head && echo done", &[]),
+            Some("TPF_PIPE='head' tpf git log && echo done".to_string())
+        );
     }
 
     #[test]
@@ -353,12 +619,18 @@ mod tests {
 
     #[test]
     fn test_rewrite_and() {
-        assert_eq!(rewrite_command("git add . && git commit", &[]), None);
+        assert_eq!(
+            rewrite_command("git add . && git commit", &[]),
+            Some("tpf git add . && tpf git commit".to_string())
+        );
     }
 
     #[test]
     fn test_rewrite_semicolon() {
-        assert_eq!(rewrite_command("git status; ls", &[]), None);
+        assert_eq!(
+            rewrite_command("git status; ls", &[]),
+            Some("tpf git status ; tpf ls".to_string())
+        );
     }
 
     #[test]
@@ -398,8 +670,11 @@ mod tests {
     }
 
     #[test]
-    fn test_rewrite_unsupported() {
-        assert_eq!(rewrite_command("python script.py", &[]), None);
+    fn test_rewrite_unsupported_proxied() {
+        assert_eq!(
+            rewrite_command("python script.py", &[]),
+            Some("tpf python script.py".to_string())
+        );
     }
 
     #[test]
@@ -408,10 +683,152 @@ mod tests {
     }
 
     #[test]
-    fn test_shell_operators_in_quotes_ok() {
-        // Pipes inside quotes should NOT be detected as shell operators
-        assert!(!has_shell_operators("git log --format='%H | %s'"));
-        assert!(!has_shell_operators(r#"git log --format="%H | %s""#));
+    fn test_dangerous_operators_in_quotes_ok() {
+        // Operators inside quotes should NOT be detected
+        assert!(!has_dangerous_operators("git log --format='%H | %s'"));
+        assert!(!has_dangerous_operators(r#"git log --format="%H | %s""#));
+        assert!(!has_dangerous_operators("git log --format='a && b'"));
+    }
+
+    #[test]
+    fn test_dangerous_operators_standalone_pipe_ok() {
+        // Standalone pipe is NOT a dangerous operator
+        assert!(!has_dangerous_operators("git log | head"));
+    }
+
+    #[test]
+    fn test_dangerous_operators_catches_double_pipe() {
+        assert!(has_dangerous_operators("git log || echo fail"));
+    }
+
+    #[test]
+    fn test_dangerous_operators_allows_and_and_semicolon() {
+        // && and ; are now handled by chain splitting, not rejected
+        assert!(!has_dangerous_operators("git add . && git commit"));
+        assert!(!has_dangerous_operators("git status; ls"));
+    }
+
+    #[test]
+    fn test_dangerous_operators_catches_lone_ampersand() {
+        assert!(has_dangerous_operators("sleep 10 &"));
+    }
+
+    #[test]
+    fn test_split_chain_basic() {
+        let chain = split_chain("source .env && psql db");
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0], ("source .env ", "&&"));
+        assert_eq!(chain[1], (" psql db", ""));
+    }
+
+    #[test]
+    fn test_split_chain_semicolon() {
+        let chain = split_chain("echo hi; ls -la");
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0], ("echo hi", ";"));
+        assert_eq!(chain[1], (" ls -la", ""));
+    }
+
+    #[test]
+    fn test_split_chain_no_split() {
+        let chain = split_chain("git status");
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0], ("git status", ""));
+    }
+
+    #[test]
+    fn test_split_chain_quoted() {
+        // && inside quotes should NOT split
+        let chain = split_chain(r#"grep "a && b" file"#);
+        assert_eq!(chain.len(), 1);
+    }
+
+    #[test]
+    fn test_rewrite_source_and_psql() {
+        assert_eq!(
+            rewrite_command("source .env && psql db", &[]),
+            Some("source .env && tpf psql db".to_string())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_cd_and_git() {
+        assert_eq!(
+            rewrite_command("cd /tmp && git status", &[]),
+            Some("cd /tmp && tpf git status".to_string())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_chain_all_supported() {
+        assert_eq!(
+            rewrite_command("git add . && git commit -m \"msg\"", &[]),
+            Some("tpf git add . && tpf git commit -m \"msg\"".to_string())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_semicolon_mixed() {
+        assert_eq!(
+            rewrite_command("echo hi; ls -la", &[]),
+            Some("echo hi ; tpf ls -la".to_string())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_chain_with_pipe_in_segment() {
+        assert_eq!(
+            rewrite_command("source .env && psql db | grep foo", &[]),
+            Some("source .env && TPF_PIPE='grep foo' tpf psql db".to_string())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_chain_still_rejects_or() {
+        assert_eq!(rewrite_command("cmd1 && cmd2 || cmd3", &[]), None);
+    }
+
+    #[test]
+    fn test_rewrite_chain_still_rejects_redirect() {
+        assert_eq!(rewrite_command("cmd1 && cmd2 > file", &[]), None);
+    }
+
+    #[test]
+    fn test_rewrite_quoted_and_not_split() {
+        assert_eq!(
+            rewrite_command(r#"grep "a && b" file"#, &[]),
+            Some(r#"tpf grep "a && b" file"#.to_string())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_chain_all_ignored() {
+        // If no segment gets rewritten, return None
+        assert_eq!(rewrite_command("echo hi && echo bye", &[]), None);
+    }
+
+    #[test]
+    fn test_split_pipeline_simple() {
+        let segments = split_pipeline("git log | head");
+        assert_eq!(segments, vec!["git log ", " head"]);
+    }
+
+    #[test]
+    fn test_split_pipeline_no_pipe() {
+        let segments = split_pipeline("git log");
+        assert_eq!(segments, vec!["git log"]);
+    }
+
+    #[test]
+    fn test_split_pipeline_quoted_pipe() {
+        let segments = split_pipeline("git log --format='%H | %s' | head");
+        assert_eq!(segments, vec!["git log --format='%H | %s' ", " head"]);
+    }
+
+    #[test]
+    fn test_split_pipeline_multi() {
+        let segments = split_pipeline("git log | grep main | head");
+        assert_eq!(segments, vec!["git log ", " grep main ", " head"]);
     }
 
     #[test]

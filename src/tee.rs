@@ -1,3 +1,9 @@
+//! Raw output recovery — saves full command output to disk on failure.
+//!
+//! When a command exits non-zero, the raw (unfiltered) output is written to
+//! `~/.local/share/tpf/tee/` with a timestamp and command slug. A hint path
+//! is printed to stderr so the user can retrieve the full output.
+
 use chrono::Local;
 use std::path::PathBuf;
 

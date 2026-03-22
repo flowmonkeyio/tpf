@@ -1,7 +1,8 @@
 # tpf
 
-**Tool-agnostic CLI proxy that cuts LLM token waste by 60-90%.**
-Works with Claude Code, Gemini CLI, and Codex — all from one binary.
+**Token Proxy Filter** — a tool-agnostic CLI proxy that minimizes LLM token consumption by filtering command output. 60-90% savings on common dev commands.
+
+Works with **Claude Code**, **Gemini CLI**, and **Codex** — all from one binary.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Built with Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
@@ -10,9 +11,9 @@ Works with Claude Code, Gemini CLI, and Codex — all from one binary.
 
 ## The Problem
 
-Every time an AI coding assistant runs `git diff`, `cargo test`, or `git log`, the **full raw output** gets stuffed into the context window. Most of it is noise — ANSI codes, progress bars, hint lines, `Compiling crate v0.1.0` repeated 60 times.
+Every time an AI coding assistant runs `git diff`, `cargo test`, or `rg`, the **full raw output** goes into the context window. Most of it is noise — ANSI codes, progress bars, hint lines, `Compiling crate v0.1.0` repeated 60 times.
 
-You're burning tokens (and money) on output the LLM doesn't need to see.
+You're burning tokens (and money) on output the LLM doesn't need.
 
 ## What tpf Does
 
@@ -30,30 +31,15 @@ You're burning tokens (and money) on output the LLM doesn't need to see.
 
 tpf sits between the LLM tool and the shell. It runs the real command, filters the noise, tracks the savings, and returns only what matters.
 
-## Real Results
-
-From a single test session in this repo:
-
-| Command | Raw Tokens | Filtered | Saved | % |
-|---------|-----------|----------|-------|---|
-| `git show HEAD~1` | 15,232 | 370 | 14,862 | **97.6%** |
-| `git diff HEAD~1` | 3,034 | 327 | 2,707 | **89.2%** |
-| `git log --stat -3` | 1,046 | 621 | 425 | **40.6%** |
-| `git status` | 97 | 50 | 47 | **48.5%** |
-| `cargo test` (77 tests) | 1,576 | 1,575 | 1 | 0.1%* |
-| **Session total** | **56,900** | **4,800** | **52,100** | **91.5%** |
-
-*\*Phase 1 stub filter — Phase 2 TOML filters will compress test output to summary-only (est. 70-90%).*
-
 ## Install
 
 ```sh
-# Rust (any platform)
-cargo install --git https://github.com/AiCodePair/tpf
-
 # From source
-git clone https://github.com/AiCodePair/tpf && cd tpf
+git clone https://github.com/flowmonkeyio/tpf && cd tpf
 cargo install --path .
+
+# Or directly from git
+cargo install --git https://github.com/flowmonkeyio/tpf
 
 # Verify
 tpf --version
@@ -73,208 +59,215 @@ tpf ls -la
 # See your savings
 tpf gain
 
-# See everything
-tpf gain --all
+# Set up LLM tool hooks (Claude/Gemini/Codex)
+tpf init
 ```
 
 That's it. No config files needed. tpf works out of the box.
 
+## How It Works
+
+tpf has two entry points that funnel through the same filtering engine:
+
+**Hook adapters** (Claude/Gemini) — intercept commands before execution, rewrite them to go through tpf:
+```
+LLM tool → hook script → tpf rewrite "cmd" → tpf <cmd>
+```
+
+**Direct execution** — run any command through tpf manually:
+```
+tpf <cmd> → execute → filter → track → output
+```
+
+### Filter Cascade
+
+Three levels, first match wins:
+
+1. **Recipe** (TOML filters) — user-defined, project-scoped or global
+2. **Stub filter** — built-in for common commands (git, cargo, ls, find, tree)
+3. **Passthrough** — output returned unchanged, still tracked
+
+### Pipeline Support
+
+For piped commands, tpf uses `TPF_PIPE` to keep exact argv on the first command while piping output through the rest:
+
+```sh
+# Hook rewrites: git log | head -20
+# Into:
+TPF_PIPE='head -20' tpf git log
+
+# Your args pass through exactly — no extra shell quoting layer
+TPF_PIPE='grep -E "PASS|FAIL"' tpf cargo test
+```
+
+The first command gets exact argv via `Command::new()` (no `sh -c`). The pipe part runs separately. This avoids the quoting pain that would come from wrapping everything in `sh -c '...'`.
+
+When piped, recipe filtering is skipped — the agent already shaped the output with the pipe.
+
 ## Supported Commands
 
-### Phase 1 — Built-in Filters (current)
+### Built-in Filters
 
 | Command | What's Filtered | Typical Savings |
 |---------|----------------|----------------|
-| `git status` | Hint lines (`use "git add"...`), ANSI codes | 30-50% |
-| `git log` | Hints, ANSI, truncate to 50 lines | 20-80% |
-| `git diff` | ANSI, truncate to 50 lines | 60-98% |
-| `git show` | ANSI, truncate to 50 lines | 60-98% |
+| `git status` | Hint lines, ANSI codes | 30-50% |
+| `git log/diff/show` | ANSI, truncate to 50 lines | 60-98% |
 | `git branch/stash/remote` | ANSI, blank lines | 20-40% |
-| `cargo build` | `Compiling`/`Downloading` noise lines | 30-50% |
-| `cargo test` | `Compiling`/`Downloading` noise lines | 10-30%* |
-| `cargo clippy` | `Compiling`/`Downloading` noise lines | 10-30%* |
+| `cargo build/test/clippy` | `Compiling`/`Downloading` noise | 10-50% |
 | `ls` / `eza` / `exa` | ANSI codes, blank lines | 10-20% |
 | `find` | Truncate to 100 lines | 20-60% |
 | `tree` | ANSI, truncate to 50 lines | 20-60% |
 
-*\*Phase 2 will collapse `test ... ok` lines to just the summary. Est. 70-90%.*
+### TOML Recipes
 
-### Unsupported Commands
+For deeper filtering, create recipes in `~/.config/tpf/recipes/`:
 
-Any command not in the table above runs as **passthrough** — tpf executes it, tracks the tokens, but doesn't filter. You still get analytics.
+```toml
+schema_version = 1
+
+[[recipes]]
+name = "cargo-test-summary"
+match_command = "^cargo test"
+
+[recipes.filter]
+strip_ansi = true
+remove_lines = ["^\\s+Compiling", "^\\s+Downloading", "^\\s+Running"]
+keep_lines = ["^test result", "^error", "^failures", "FAILED"]
+remove_blank_lines = true
+max_lines = 80
+lines_from = "tail"
+on_empty = "(all tests passed, no output after filtering)"
+truncation_hint = "{total_lines} lines of test output, showing last {shown_lines}"
+```
+
+Recipe pipeline (always in this order):
+1. `strip_ansi` — remove ANSI escape codes
+2. `remove_lines` — drop lines matching any regex
+3. `keep_lines` — keep only lines matching at least one regex
+4. `replace` — regex substitution within each line
+5. `remove_blank_lines` — collapse consecutive blank lines
+6. `max_lines` — truncate (head/tail/both via `lines_from`)
+7. `on_empty` — fallback message if result is empty
+
+Project-scoped recipes use `match_project`:
+```toml
+[[recipes]]
+name = "jest-summary"
+match_command = "^jest|node_modules/.bin/jest"
+match_project = "my-frontend"
+```
+
+### Passthrough
+
+Any command not matched by a recipe or built-in filter runs as passthrough — tpf executes it, tracks the tokens, but doesn't modify output. You still get analytics.
 
 ### Never Rewritten
 
 `cd`, `echo`, `cat`, `head`, `tail`, `rm`, `cp`, `mv`, `mkdir`, `touch`, `pwd`, `which`, and other side-effect-only or built-in commands are never intercepted.
 
-## Multi-Tool, Multi-Model Tracking
+## AI-Assisted Recipe Generation
 
-tpf tracks which LLM tool and model ran each command via environment variables:
+tpf can analyze your command history and generate recipes using Claude:
 
 ```sh
-# Set by hook adapters automatically, or manually:
-TPF_LLM_TOOL=claude TPF_LLM_MODEL=opus tpf git status
-TPF_LLM_TOOL=gemini TPF_LLM_MODEL=pro tpf cargo test
-TPF_LLM_TOOL=codex  tpf git diff
-```
+# Enable learn mode to capture samples
+tpf learn on
 
-Then compare:
+# Work normally — samples are captured silently
+tpf cargo test
+tpf git log --oneline -20
 
-```
-$ tpf gain
-═══ Token Savings Summary ═══
+# Analyze opportunities (which commands waste the most tokens)
+tpf analyze
 
-  Commands tracked: 847
-  Tokens saved:     2.1M
-  Overall savings:  73.2%
+# Generate recipes with AI
+tpf analyze --ai
 
-── By LLM Tool ──
-  claude          523 cmds    1.4M tokens saved  78.3%
-  gemini          201 cmds    512K tokens saved   65.1%
-  codex           123 cmds    188K tokens saved   62.4%
+# Generate and save recipes
+tpf analyze --ai --save
 
-── By Model ──
-  opus                   312 cmds    890K tokens saved  81.2%
-  sonnet                 211 cmds    510K tokens saved  74.6%
-  pro                    201 cmds    512K tokens saved  65.1%
-  codex                  123 cmds    188K tokens saved  62.4%
+# Target a specific command or project
+tpf analyze --ai --cmd "cargo test" --project my-api
 
-── By Project ──
-  my-api                        312 cmds    1.1M tokens saved  79.4%
-  frontend                      298 cmds    650K tokens saved  68.2%
-  infra                         237 cmds    350K tokens saved  61.8%
+# Test recipes against captured samples
+tpf analyze --dry-run "cargo test"
+tpf analyze --dry-run "cargo test" --project my-api
 ```
 
 ## Analytics Dashboard
 
 ```sh
-tpf gain                        # summary + top commands + by-tool + by-project
-tpf gain --tool claude          # filter everything to Claude
+tpf gain                        # summary + top patterns + by-tool + by-project
+tpf gain --tool claude          # filter to Claude
 tpf gain --project              # filter to current directory
-tpf gain --tool claude --project # combine filters
 tpf gain --history              # last 10 commands with savings
 tpf gain --daily                # daily breakdown (30 days)
 tpf gain --weekly               # weekly breakdown (12 weeks)
 tpf gain --monthly              # monthly breakdown (12 months)
 tpf gain --all                  # everything: category, filter type, exec time,
-                                #   project×tool matrix, cumulative totals
+                                #   project x tool matrix, cumulative totals
 tpf gain --format json          # export all data as JSON
-tpf gain --format json --all    # full JSON export
 ```
+
+The dashboard groups by **pipeline pattern** — `git log`, `git log | head`, `cargo test | grep FAIL` are separate entries. A two-level table shows the pattern with aggregate stats, then individual command variants underneath.
 
 All flags compose: `tpf gain --all --tool claude --project` shows every breakdown filtered to Claude in the current project.
 
-## Learn Mode
+## Multi-Tool, Multi-Model Tracking
 
-Capture raw command input/output to disk for filter optimization:
-
-```sh
-# Enable for a session
-export TPF_LEARN=1
-
-# Work normally — every command gets captured
-tpf git status
-tpf cargo test
-tpf git diff HEAD~1
-
-# Review what was captured
-tpf learn
-```
-
-```
-Learn data: ~/.local/share/tpf/learn
-
-  COMMAND                     RUNS     AVG IN    AVG OUT  AVG SAVED   AVG %
-  ---------------------------------------------------------------------------
-  cargo test                     5       1576       1575          1    0.1%
-  git diff                       3       3034        327       2707   89.2%
-  git log                        8       1046        621        425   40.6%
-  git status                    12         97         50         47   48.5%
-```
-
-Each command gets its own directory with raw text files you can inspect:
-
-```
-~/.local/share/tpf/learn/
-├── cargo_test/
-│   ├── meta.json                    ← invocation stats (JSON array)
-│   ├── 20260316_153000_raw.txt      ← actual command output
-│   └── 20260316_153000_filtered.txt ← what tpf sent to the LLM
-├── git_diff/
-│   ├── meta.json
-│   └── ...
-```
-
-Diff raw vs filtered to see exactly what's being kept and dropped:
+tpf tracks which LLM tool and model ran each command:
 
 ```sh
-diff ~/.local/share/tpf/learn/cargo_test/*_raw.txt \
-     ~/.local/share/tpf/learn/cargo_test/*_filtered.txt
+# Set automatically by hook adapters (tpf init)
+# Or manually:
+TPF_LLM_TOOL=claude TPF_LLM_MODEL=opus tpf git status
 ```
 
-Stats (token counts, savings trends) live in SQLite at `~/.local/share/tpf/tracking.db`. Learn captures are files-only — designed for human review.
+The dashboard breaks down savings by tool and model so you can compare token efficiency across your LLM tools.
 
 ## LLM Hook Integration
 
-tpf works with any LLM tool through hook adapters. The `tpf rewrite` command is the shared brain:
+### Automated Setup
 
 ```sh
-# If the command is supported, prints the rewritten command and exits 0
-$ tpf rewrite git status
-tpf git status
+tpf init                    # detect and set up all installed tools
+tpf init --tool claude      # set up Claude Code only
+tpf init --tool codex       # set up Codex only
+tpf uninstall               # remove all hooks
+tpf uninstall --tool claude # remove Claude hooks only
+```
 
-# If not supported, exits 1 (adapter passes through unchanged)
-$ tpf rewrite python script.py
-$ echo $?
-1
+`tpf init` detects installed tools (`~/.claude/`, `~/.gemini/`, `~/.codex/`), writes hook scripts, and configures settings files. `tpf uninstall` cleanly removes only the TPF hooks — your other hooks and settings are preserved.
 
-# Compound commands are never rewritten (safe by default)
+### How Hooks Work
+
+The `tpf rewrite` command is the shared brain for all adapters:
+
+```sh
+$ tpf rewrite "git status"
+tpf git status                              # simple command
+
 $ tpf rewrite "git log | head"
-$ echo $?
-1
+TPF_PIPE='head' tpf git log                 # piped: TPF_PIPE for exact argv
+
+$ tpf rewrite "source .env && psql db"
+source .env && tpf psql db                  # chain: rewrite each segment
+
+$ tpf rewrite "git log > out.txt"
+# exit 1 — dangerous operators rejected
 ```
 
-### Claude Code (PreToolUse hook)
+Hook scripts call `tpf rewrite`, get back the rewritten command (or exit 1 for passthrough), and inject it into the LLM tool's execution.
+
+### Fallback: tpf exec
+
+For commands where `TPF_PIPE` doesn't apply (e.g., sudo + pipe), or when you need full shell interpretation:
 
 ```sh
-# ~/.claude/hooks/pretooluse.sh
-#!/bin/bash
-if [ "$TOOL_NAME" = "Bash" ]; then
-  rewritten=$(TPF_LLM_TOOL=claude TPF_LLM_MODEL="${CLAUDE_MODEL:-}" tpf rewrite "$TOOL_INPUT" 2>/dev/null) || exit 0
-  echo "$rewritten"
-fi
+tpf exec 'sudo git log | head'
 ```
 
-### Gemini CLI (BeforeTool hook)
-
-```sh
-# ~/.gemini/hooks/beforetool.sh
-#!/bin/bash
-if [ "$TOOL_TYPE" = "shell" ]; then
-  rewritten=$(TPF_LLM_TOOL=gemini tpf rewrite "$COMMAND" 2>/dev/null) || exit 0
-  echo "$rewritten"
-fi
-```
-
-### Codex
-
-Add to your Codex instructions:
-```
-When running shell commands, prefix supported commands with:
-TPF_LLM_TOOL=codex tpf
-Example: TPF_LLM_TOOL=codex tpf git status
-```
-
-### Direct CLI use
-
-```sh
-# Just run commands through tpf directly
-tpf git status
-tpf cargo test --all
-
-# With verbose mode to see savings per command
-tpf -v git log --oneline -20
-```
+`tpf exec` runs the entire string through `sh -c` and captures the final output. Recipe filtering is skipped for piped/exec commands since the pipeline already shapes the output.
 
 ## Configuration
 
@@ -282,7 +275,7 @@ Optional. tpf works with zero config. Create `~/.config/tpf/config.toml` to cust
 
 ```toml
 [tracking]
-enabled = true           # track token savings (default: true)
+enabled = true            # track token savings (default: true)
 history_days = 90         # how long to keep stats (default: 90)
 # database_path = "..."  # custom DB path (default: ~/.local/share/tpf/tracking.db)
 
@@ -293,36 +286,34 @@ min_size = 500            # skip tee for outputs under this size (bytes)
 
 [hooks]
 exclude_commands = []     # commands to never rewrite, e.g. ["npm", "yarn"]
+
+[learn]
+enabled = false           # persistent learn mode (default: false, use tpf learn on/off)
 ```
 
-Override the database path per-session with `TPF_DB_PATH`:
-
+Override the database path per-session:
 ```sh
-# Isolated testing — no impact on other terminals
 TPF_DB_PATH=/tmp/test.db tpf git status
 ```
-
-## How Token Estimation Works
-
-tpf uses a character-based heuristic: **1 token ~ 4 characters** (industry standard, ~90-95% accurate for English and code). This is the same rule of thumb OpenAI documents.
-
-Full BPE tokenizer crates (`tiktoken-rs`, `bpe-openai`) were evaluated and rejected: they add 3-5MB to the binary and 15-50ms to startup for vocabulary loading — exceeding both the 5MB binary and 10ms startup targets.
-
-Since tpf measures *relative* savings (input vs output with the same estimator), the savings percentages are accurate regardless of absolute token count precision.
 
 ## Architecture
 
 ```
 src/
-  main.rs       CLI routing + execute_filtered pipeline
-  config.rs     ~/.config/tpf/config.toml (serde + TOML)
-  registry.rs   RegexSet command classification + stub filters
-  rewrite.rs    tpf rewrite protocol for hook adapters
-  tracking.rs   SQLite: record, query, aggregate (QueryFilter)
-  gain.rs       Analytics dashboard (terminal + JSON)
+  main.rs       CLI routing, execute_filtered, execute_shell_pipeline, process_output
+  config.rs     ~/.config/tpf/config.toml (serde + TOML defaults)
+  registry.rs   RegexSet command classification + stub filters + rewrite logic
+  rewrite.rs    tpf rewrite entry point (hook adapter protocol)
+  tracking.rs   SQLite: record, query, aggregate, pipeline patterns
+  recipes.rs    TOML recipe engine: load, match, 7-step filter pipeline
+  gain.rs       Analytics dashboard (terminal tables + JSON export)
+  analyze.rs    Opportunity detection + AI recipe generation via Claude
   learn.rs      Raw I/O capture to files for analysis
+  setup.rs      Hook installation: Claude/Gemini/Codex adapters
+  status.rs     Quick status dashboard (default command)
   tee.rs        Raw output recovery on failure
-  utils.rs      strip_ansi, estimate_tokens, execute_command
+  utils.rs      strip_ansi, estimate_tokens, execute_command, shell_quote,
+                extract_pipeline_pattern, resolve_project_root
 ```
 
 ## Performance
@@ -332,35 +323,20 @@ src/
 | Startup time | <10ms | ~3ms |
 | Memory | <5MB | ~2MB |
 | Binary size | <5MB | 3.5MB |
-| Token savings | 20-50% (Phase 1) | 40-92% (varies by command) |
+| Token savings (built-in) | 20-50% | 40-98% |
+| Token savings (recipes) | 60-90% | 70-99% |
 
-## Comparison with Alternatives
+## Token Estimation
 
-| Feature | tpf | [rtk](https://github.com/rtk-ai/rtk) | [tokf](https://github.com/mpecan/tokf) | [snip](https://github.com/edouard-claude/snip) |
-|---------|-----|-----|------|------|
-| Language | Rust | Rust | Rust | Go |
-| Tool-agnostic | Yes (Claude, Gemini, Codex) | Claude Code only | Claude Code only | Claude Code only |
-| Per-model tracking | Yes | No | No | No |
-| Per-project analytics | Yes | No | No | No |
-| Learn/capture mode | Yes | Yes (`discover`) | No | No |
-| TOML filter config | Phase 2 | Yes | Yes | No |
-| Binary size | 3.5MB | ~4MB | ~3MB | ~5MB |
+tpf uses **1 token ~ 4 characters** (industry standard, ~90-95% accurate for English and code). Full BPE tokenizers were evaluated and rejected: they add 3-5MB to the binary and 15-50ms to startup.
 
-tpf's differentiator is **tool-agnostic from day one**. Same binary, same filters, same analytics — whether you're using Claude Code, Gemini CLI, or Codex. Switch tools without losing your data.
-
-## Roadmap
-
-- **Phase 1** (current): Stub filters, SQLite tracking, analytics, learn mode
-- **Phase 2**: TOML filter engine, Claude Code hook adapter, `tpf init`/`tpf uninstall`
-- **Phase 3**: Gemini CLI + Codex adapters, auto-detection
-- **Phase 4**: docker/npm/python/go/kubectl filters, `tpf discover`
-- **Phase 5**: Performance polish, CI/CD, `tpf verify`
+Since tpf measures *relative* savings (input vs output with the same estimator), savings percentages are accurate regardless of absolute token count precision.
 
 ## Contributing
 
 ```sh
-git clone https://github.com/AiCodePair/tpf && cd tpf
-cargo test --all           # 86 tests
+git clone https://github.com/flowmonkeyio/tpf && cd tpf
+cargo test --all           # 247 tests
 cargo clippy --all-targets # lint
 cargo fmt --all            # format
 ```
