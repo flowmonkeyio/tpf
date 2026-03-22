@@ -100,6 +100,21 @@ fn test_ls_runs() {
 }
 
 #[test]
+fn test_pipe_strips_ansi() {
+    let output = tpf_bin()
+        .env("TPF_PIPE", "cat")
+        .args(["echo", "-e", "\x1b[31mred\x1b[0m normal"])
+        .output()
+        .expect("should run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // ANSI codes should be stripped even though piped
+    assert!(!stdout.contains("\x1b["));
+    assert!(stdout.contains("red"));
+    assert!(stdout.contains("normal"));
+}
+
+#[test]
 fn test_gain_empty_or_summary() {
     let output = tpf_bin().arg("gain").output().expect("should run");
     if !output.status.success() {
