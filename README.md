@@ -68,7 +68,7 @@ From 5 days of production use across a TypeScript/Go monorepo — 12,782 command
 
 | Tool | Commands | Input Tokens | Saved | Savings |
 |------|-------:|-------------:|------:|--------:|
-| Codex | 10,028 | 28.5M | 9.8M | **34.3%** |
+| Codex | 12,514 | 42.3M | 21.0M | **49.6%** |
 | Claude Code | 305 | 268K | 48K | **17.9%** |
 
 ### What the data shows
