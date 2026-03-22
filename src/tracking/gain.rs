@@ -11,7 +11,7 @@ use tabled::settings::style::HorizontalLine;
 use tabled::settings::{Alignment, Border, Modify, Style};
 use tabled::{Table, Tabled};
 
-use crate::tracking::{QueryFilter, Tracker};
+use super::{QueryFilter, Tracker};
 
 // ── Bar chart helpers ──
 

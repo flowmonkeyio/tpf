@@ -9,16 +9,10 @@
 //!
 //! Both paths go through `process_output()` for filtering, tracking, and learn capture.
 
-mod analyze;
+mod capture;
+mod cli;
 mod config;
-mod gain;
-mod learn;
-mod recipes;
-mod registry;
-mod rewrite;
-mod setup;
-mod status;
-mod tee;
+mod filter;
 mod tracking;
 mod utils;
 
@@ -138,10 +132,10 @@ fn main() {
     let cli = Cli::parse();
 
     let result = match cli.command {
-        None => status::run(),
+        None => cli::status::run(),
         Some(Commands::Rewrite { args }) => {
             let cmd = args.join(" ");
-            rewrite::run(&cmd)
+            filter::rewrite::run(&cmd)
         }
         Some(Commands::Gain {
             project,
@@ -155,7 +149,7 @@ fn main() {
         }) => {
             let config = config::Config::load().unwrap_or_default();
             let db_path = config.resolve_db_path();
-            gain::run(
+            tracking::gain::run(
                 &db_path,
                 project.clone(),
                 history || all,
@@ -178,17 +172,17 @@ fn main() {
             project,
             prompt,
             model,
-        }) => analyze::run(ai, save, live_test, dry_run, cmd, project, prompt, model),
+        }) => cli::analyze::run(ai, save, live_test, dry_run, cmd, project, prompt, model),
         Some(Commands::Recipes { validate }) => {
-            let book = recipes::RecipeBook::load();
+            let book = filter::recipes::RecipeBook::load();
             book.show(validate);
             Ok(())
         }
         Some(Commands::RecipeInstall { project, filename }) => {
-            recipes::install_from_stdin(project, filename)
+            filter::recipes::install_from_stdin(project, filename)
         }
-        Some(Commands::Init { tool }) => setup::init(tool),
-        Some(Commands::Uninstall { tool }) => setup::uninstall(tool),
+        Some(Commands::Init { tool }) => cli::setup::init(tool),
+        Some(Commands::Uninstall { tool }) => cli::setup::uninstall(tool),
         Some(Commands::Exec { args }) => execute_shell_pipeline(args, cli.verbose),
         Some(Commands::External(args)) => execute_filtered(args, cli.verbose),
     };
@@ -317,7 +311,7 @@ fn process_output(
     result: ExecutionResult,
     timer: tracking::TimedExecution,
     config: &config::Config,
-    recipe_book: &recipes::RecipeBook,
+    recipe_book: &filter::recipes::RecipeBook,
     verbose: bool,
 ) -> Result<()> {
     let project_path = utils::resolve_project_root();
@@ -326,7 +320,7 @@ fn process_output(
     let (filtered, filter_type) = if result.piped {
         (result.raw.clone(), "piped".to_string())
     } else {
-        registry::filter_output(
+        filter::registry::filter_output(
             &result.classify_cmd,
             &result.raw,
             recipe_book,
@@ -335,7 +329,7 @@ fn process_output(
     };
 
     let hint = if result.exit_code != 0 {
-        tee::tee_and_hint(&result.raw, &result.slug, result.exit_code, &config.tee)
+        capture::tee::tee_and_hint(&result.raw, &result.slug, result.exit_code, &config.tee)
     } else {
         None
     };
@@ -365,8 +359,8 @@ fn process_output(
         );
     }
 
-    if learn::is_active_with_config(config) {
-        learn::capture(
+    if capture::learn::is_active_with_config(config) {
+        capture::learn::capture(
             &result.full_cmd,
             &result.raw,
             &filtered,
@@ -416,10 +410,10 @@ fn execute_filtered(args: Vec<OsString>, verbose: bool) -> Result<()> {
     std::env::remove_var("TPF_PIPE");
 
     let config = config::Config::load().unwrap_or_default();
-    let recipe_book = recipes::RecipeBook::load();
+    let recipe_book = filter::recipes::RecipeBook::load();
 
     if verbose {
-        let classification = registry::classify_command(&full_cmd);
+        let classification = filter::registry::classify_command(&full_cmd);
         eprintln!(
             "tpf: command={:?} classification={:?}",
             full_cmd, classification
@@ -499,10 +493,10 @@ fn execute_shell_pipeline(args: Vec<String>, verbose: bool) -> Result<()> {
     let classify_cmd = utils::extract_first_pipe_segment(&full_cmd).to_string();
 
     let config = config::Config::load().unwrap_or_default();
-    let recipe_book = recipes::RecipeBook::load();
+    let recipe_book = filter::recipes::RecipeBook::load();
 
     if verbose {
-        let classification = registry::classify_command(&classify_cmd);
+        let classification = filter::registry::classify_command(&classify_cmd);
         eprintln!(
             "tpf exec: cmd={:?} classify={:?} classification={:?}",
             full_cmd, classify_cmd, classification

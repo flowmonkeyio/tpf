@@ -7,7 +7,7 @@ use colored::Colorize;
 use std::path::Path;
 
 use crate::config::Config;
-use crate::recipes::RecipeBook;
+use crate::filter::recipes::RecipeBook;
 use crate::tracking::Tracker;
 
 fn format_compact(n: usize) -> String {

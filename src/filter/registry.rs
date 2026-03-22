@@ -6,7 +6,7 @@
 use lazy_static::lazy_static;
 use regex::{Regex, RegexSet};
 
-use crate::recipes::RecipeBook;
+use super::recipes::RecipeBook;
 use crate::utils::strip_ansi;
 
 lazy_static! {
@@ -874,7 +874,7 @@ mod tests {
 
     #[test]
     fn test_filter_savings_git() {
-        let fixture = include_str!("../tests/fixtures/git_status_raw.txt");
+        let fixture = include_str!("../../tests/fixtures/git_status_raw.txt");
         let filtered = apply_filter("git", "git status", fixture);
         let input_tokens = crate::utils::estimate_tokens(fixture);
         let output_tokens = crate::utils::estimate_tokens(&filtered);
@@ -892,7 +892,7 @@ mod tests {
 
     #[test]
     fn test_filter_savings_cargo() {
-        let fixture = include_str!("../tests/fixtures/cargo_test_raw.txt");
+        let fixture = include_str!("../../tests/fixtures/cargo_test_raw.txt");
         let filtered = apply_filter("cargo", "cargo test", fixture);
         let input_tokens = crate::utils::estimate_tokens(fixture);
         let output_tokens = crate::utils::estimate_tokens(&filtered);
@@ -910,7 +910,7 @@ mod tests {
 
     #[test]
     fn test_filter_savings_find() {
-        let fixture = include_str!("../tests/fixtures/find_raw.txt");
+        let fixture = include_str!("../../tests/fixtures/find_raw.txt");
         let filtered = apply_filter("find", "find . -name '*.rs'", fixture);
         let input_tokens = crate::utils::estimate_tokens(fixture);
         let output_tokens = crate::utils::estimate_tokens(&filtered);

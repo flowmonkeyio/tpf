@@ -6,7 +6,7 @@
 use anyhow::{Context, Result};
 use colored::Colorize;
 
-use crate::{config, learn, recipes, registry, tracking, utils};
+use crate::{capture::learn, config, filter::recipes, filter::registry, tracking, utils};
 
 pub fn run(
     ai: bool,

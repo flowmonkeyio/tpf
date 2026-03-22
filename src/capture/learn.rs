@@ -43,15 +43,8 @@ fn command_slug(cmd: &str) -> String {
 }
 
 pub fn is_active_with_config(config: &crate::config::Config) -> bool {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static WARNED: AtomicBool = AtomicBool::new(false);
-
     let env_override = std::env::var("TPF_LEARN").unwrap_or_default() == "1";
-    let config_enabled = config.learn.enabled;
-    let active = env_override || config_enabled;
-
-    // Silently active — no banner noise
-    active
+    env_override || config.learn.enabled
 }
 
 #[derive(Serialize, Deserialize)]
