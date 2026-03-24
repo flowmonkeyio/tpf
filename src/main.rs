@@ -118,6 +118,13 @@ enum Commands {
         )]
         filename: Option<String>,
     },
+    /// Filter arbitrary text from stdin (for LLM prompt compression)
+    Filter {
+        #[arg(long, help = "Tag for LLM tool tracking (e.g. phalanx, claude)")]
+        tool: Option<String>,
+        #[arg(long, help = "Label for stats output")]
+        label: Option<String>,
+    },
     /// Run a shell pipeline with TPF filtering and tracking
     Exec {
         #[arg(trailing_var_arg = true, required = true)]
@@ -183,6 +190,7 @@ fn main() {
         }
         Some(Commands::Init { tool }) => cli::setup::init(tool),
         Some(Commands::Uninstall { tool }) => cli::setup::uninstall(tool),
+        Some(Commands::Filter { tool, label }) => filter_stdin(tool, label, cli.verbose),
         Some(Commands::Exec { args }) => execute_shell_pipeline(args, cli.verbose),
         Some(Commands::External(args)) => execute_filtered(args, cli.verbose),
     };
@@ -392,6 +400,135 @@ fn process_output(
     }
 
     Ok(())
+}
+
+fn filter_stdin(tool: Option<String>, label: Option<String>, verbose: bool) -> Result<()> {
+    use std::io::Read;
+
+    let mut input = String::new();
+    std::io::stdin()
+        .read_to_string(&mut input)
+        .context("Failed to read stdin")?;
+
+    if input.is_empty() {
+        return Ok(());
+    }
+
+    let config = config::Config::load().unwrap_or_default();
+    let recipe_book = filter::recipes::RecipeBook::load();
+
+    // Apply filtering: ANSI strip + recipe matching + generic text compression
+    let stripped = utils::strip_ansi(&input);
+
+    // Try recipe-based filtering (recipes can match on label or tool)
+    let recipe_cmd = label.as_deref().unwrap_or("filter");
+    let project_path = utils::resolve_project_root();
+    let (after_recipes, filter_type) = if let Some(recipe) = recipe_book.find(recipe_cmd, &project_path) {
+        (recipe.apply(&stripped), format!("recipe:{}", recipe.name))
+    } else {
+        (stripped, "text".to_string())
+    };
+
+    // Generic text compression: collapse blank lines, deduplicate consecutive lines, trim
+    let filtered = compress_text(&after_recipes);
+
+    // Write filtered text to stdout
+    print!("{}", filtered);
+
+    // Stats to stderr
+    let input_tokens = utils::estimate_tokens(&input);
+    let output_tokens = utils::estimate_tokens(&filtered);
+    let saved = input_tokens.saturating_sub(output_tokens);
+    let pct = if input_tokens > 0 {
+        (saved as f64 / input_tokens as f64) * 100.0
+    } else {
+        0.0
+    };
+
+    let label_str = label.as_deref().unwrap_or("");
+    if verbose || saved > 0 {
+        eprintln!(
+            "tpf filter{}: {} tokens in, {} tokens out, {} saved ({:.1}%)",
+            if label_str.is_empty() { String::new() } else { format!(" [{}]", label_str) },
+            input_tokens, output_tokens, saved, pct
+        );
+    }
+
+    // Track savings if tracking is enabled
+    if config.tracking.enabled && saved > 0 {
+        let db_path = config.resolve_db_path();
+        let timer = tracking::TimedExecution::start();
+        let tool_tag = tool.unwrap_or_else(|| std::env::var("TPF_LLM_TOOL").unwrap_or_default());
+        if !tool_tag.is_empty() {
+            std::env::set_var("TPF_LLM_TOOL", &tool_tag);
+        }
+        timer.track(
+            &db_path,
+            &format!("tpf filter {}", label_str),
+            &format!("tpf filter {}", label_str),
+            &input,
+            &filtered,
+            &filter_type,
+            config.tracking.history_days,
+        );
+    }
+
+    Ok(())
+}
+
+/// Generic text compression for arbitrary text (prompts, documents, etc.).
+/// - Collapse 3+ consecutive blank lines to 2
+/// - Collapse runs of spaces/tabs to single space
+/// - Strip trailing whitespace per line
+/// - Deduplicate consecutive identical non-empty lines
+/// - Trim leading/trailing whitespace
+fn compress_text(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+
+    let lines: Vec<&str> = text.lines().collect();
+    let mut result: Vec<String> = Vec::with_capacity(lines.len());
+    let mut consecutive_blanks = 0;
+
+    for line in &lines {
+        let trimmed_end = line.trim_end();
+        // Collapse horizontal whitespace runs
+        let compressed: String = collapse_horizontal_whitespace(trimmed_end);
+
+        if compressed.trim().is_empty() {
+            consecutive_blanks += 1;
+            if consecutive_blanks <= 2 {
+                result.push(String::new());
+            }
+        } else {
+            consecutive_blanks = 0;
+            // Deduplicate consecutive identical lines
+            if result.last().map_or(true, |prev| prev != &compressed) {
+                result.push(compressed);
+            }
+        }
+    }
+
+    let out = result.join("\n");
+    out.trim().to_string()
+}
+
+fn collapse_horizontal_whitespace(line: &str) -> String {
+    let mut result = String::with_capacity(line.len());
+    let mut in_whitespace = false;
+    for c in line.chars() {
+        if c == ' ' || c == '\t' {
+            if !in_whitespace {
+                result.push(' ');
+                in_whitespace = true;
+            }
+        } else {
+            result.push(c);
+            in_whitespace = false;
+        }
+    }
+    result
 }
 
 fn execute_filtered(args: Vec<OsString>, verbose: bool) -> Result<()> {
