@@ -107,18 +107,22 @@ Requires Rust 1.70+. Binary is ~3.5MB. No runtime dependencies.
 ## Quick Start
 
 ```sh
+# Set up hooks + starter recipes
+tpf init
+
 # Run any command through tpf
 tpf git status
 tpf cargo test
 tpf git log --oneline -20
-tpf ls -la
 
 # See your savings
 tpf gain
 
-# Set up LLM tool hooks (Claude/Gemini/Codex)
-tpf init
+# Print agent instructions (any LLM can run this to learn tpf)
+tpf guide
 ```
+
+`tpf init` creates hook adapters for your LLM tools and writes starter recipes to `~/.config/tpf/recipes/` covering git, test runners, and rg out of the box.
 
 That's it. No config files needed. tpf works out of the box.
 
@@ -310,7 +314,17 @@ tpf uninstall               # remove all hooks
 tpf uninstall --tool claude # remove Claude hooks only
 ```
 
-`tpf init` detects installed tools (`~/.claude/`, `~/.gemini/`, `~/.codex/`), writes hook scripts, and configures settings files. `tpf uninstall` cleanly removes only the TPF hooks — your other hooks and settings are preserved.
+`tpf init` detects installed tools (`~/.claude/`, `~/.gemini/`, `~/.codex/`), writes hook scripts, configures settings files, and creates starter recipes in `~/.config/tpf/recipes/`. `tpf uninstall` cleanly removes only the TPF hooks — your other hooks, settings, and recipes are preserved.
+
+### Agent Instructions
+
+Any LLM agent can learn how to use tpf by running one command:
+
+```sh
+tpf guide
+```
+
+This prints complete usage instructions covering prefixing, piping, chaining, stdin filtering, recipes, learn mode, and analytics. Add `tpf guide` to your project's CLAUDE.md or AGENTS.md, or let the agent call it directly.
 
 ### How Hooks Work
 
