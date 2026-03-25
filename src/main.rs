@@ -118,6 +118,13 @@ enum Commands {
         )]
         filename: Option<String>,
     },
+    /// Filter text from stdin through the recipe pipeline
+    Filter {
+        #[arg(long, help = "Command name for recipe matching (e.g. 'jest', 'psql')")]
+        cmd: Option<String>,
+        #[arg(long, help = "LLM tool for tracking (e.g. phalanx, claude)")]
+        tool: Option<String>,
+    },
     /// Run a shell pipeline with TPF filtering and tracking
     Exec {
         #[arg(trailing_var_arg = true, required = true)]
@@ -181,6 +188,7 @@ fn main() {
         Some(Commands::RecipeInstall { project, filename }) => {
             filter::recipes::install_from_stdin(project, filename)
         }
+        Some(Commands::Filter { cmd, tool }) => filter_stdin(cmd, tool, cli.verbose),
         Some(Commands::Init { tool }) => cli::setup::init(tool),
         Some(Commands::Uninstall { tool }) => cli::setup::uninstall(tool),
         Some(Commands::Exec { args }) => execute_shell_pipeline(args, cli.verbose),
@@ -236,6 +244,82 @@ fn handle_learn(action: Option<String>) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Filter arbitrary text from stdin through the recipe pipeline.
+/// Same filter cascade as command output: recipe > stub > passthrough.
+/// No hardcoded compression — if you want dedup/blank-collapse, use a recipe.
+fn filter_stdin(cmd: Option<String>, tool: Option<String>, verbose: bool) -> Result<()> {
+    use std::io::Read;
+
+    let mut input = String::new();
+    std::io::stdin()
+        .read_to_string(&mut input)
+        .context("Failed to read stdin")?;
+    if input.is_empty() {
+        return Ok(());
+    }
+
+    let config = config::Config::load().unwrap_or_default();
+    let recipe_book = filter::recipes::RecipeBook::load();
+    let project_path = utils::resolve_project_root();
+
+    // Use --cmd for recipe matching, default to "filter"
+    let match_cmd = cmd.as_deref().unwrap_or("filter");
+
+    // Same cascade as process_output: recipe > stub > passthrough
+    let (filtered, filter_type) =
+        filter::registry::filter_output(match_cmd, &input, &recipe_book, &project_path);
+
+    // Output filtered text to stdout
+    print!("{}", filtered);
+    if !filtered.is_empty() && !filtered.ends_with('\n') {
+        println!();
+    }
+
+    // Stats
+    let input_tokens = utils::estimate_tokens(&input);
+    let output_tokens = utils::estimate_tokens(&filtered);
+    let saved = input_tokens.saturating_sub(output_tokens);
+    let pct = if input_tokens > 0 {
+        (saved as f64 / input_tokens as f64) * 100.0
+    } else {
+        0.0
+    };
+
+    if verbose {
+        eprintln!(
+            "tpf filter: {} tokens in, {} tokens out, {} saved ({:.1}%)",
+            input_tokens, output_tokens, saved, pct
+        );
+    }
+
+    // Track (always, same as normal path — even 0% savings for analytics)
+    if config.tracking.enabled {
+        let db_path = config.resolve_db_path();
+        let llm_tool = tool.unwrap_or_else(|| std::env::var("TPF_LLM_TOOL").unwrap_or_default());
+        let llm_model = std::env::var("TPF_LLM_MODEL").unwrap_or_default();
+        let project = utils::resolve_project_root();
+
+        if let Ok(tracker) = tracking::Tracker::new(&db_path) {
+            let tracker = tracker.with_history_days(config.tracking.history_days);
+            let _ = tracker.record(
+                &format!("filter {}", match_cmd),
+                &format!("tpf filter {}", match_cmd),
+                input_tokens,
+                output_tokens,
+                saved,
+                pct,
+                0,
+                &project,
+                &llm_tool,
+                &llm_model,
+                &filter_type,
+            );
+        }
+    }
+
+    Ok(())
 }
 
 struct ExecutionResult {
