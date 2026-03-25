@@ -54,17 +54,19 @@ jq -n --arg cmd "TPF_LLM_TOOL=gemini $REWRITTEN" \
     )
 }
 
-const CODEX_INSTRUCTIONS: &str = r#"## TPF Token Proxy Filter
+fn tool_instructions(tool_name: &str) -> String {
+    format!(
+        r#"## TPF Token Proxy Filter
 
 TPF reduces token consumption by filtering noisy command output. It wraps commands transparently — your args are passed through exactly. Output is trimmed by recipes (TOML filters) to remove noise while keeping what matters.
 
 ### How to prefix commands
 
-Prefix ALL shell commands with `TPF_LLM_TOOL=codex tpf`:
-- `TPF_LLM_TOOL=codex tpf git status`
-- `TPF_LLM_TOOL=codex tpf cargo test`
-- `TPF_LLM_TOOL=codex tpf psql "$DATABASE_URL" -c "SELECT count(*) FROM users"`
-- `TPF_LLM_TOOL=codex tpf rg "pattern" src/`
+Prefix ALL shell commands with `TPF_LLM_TOOL={tool} tpf`:
+- `TPF_LLM_TOOL={tool} tpf git status`
+- `TPF_LLM_TOOL={tool} tpf cargo test`
+- `TPF_LLM_TOOL={tool} tpf psql "$DATABASE_URL" -c "SELECT count(*) FROM users"`
+- `TPF_LLM_TOOL={tool} tpf rg "pattern" src/`
 
 Your arguments are passed directly to the command — no extra shell layer, no quoting changes. Write the command exactly as you would without tpf, just add the prefix.
 
@@ -75,16 +77,16 @@ cd, echo, cat, head, tail, mkdir, rm, mv, cp, chmod, pwd, export, source, set, u
 ### Piped commands
 
 For piped commands, set `TPF_PIPE` with the pipe part. The first command keeps exact argv (no quoting issues). The pipe runs separately.
-- `TPF_PIPE='head -20' TPF_LLM_TOOL=codex tpf git log --oneline`
-- `TPF_PIPE='grep FAILED' TPF_LLM_TOOL=codex tpf cargo test`
-- `TPF_PIPE='grep -E "PASS|FAIL" | tail -5' TPF_LLM_TOOL=codex tpf psql "$DB" -f query.sql`
+- `TPF_PIPE='head -20' TPF_LLM_TOOL={tool} tpf git log --oneline`
+- `TPF_PIPE='grep FAILED' TPF_LLM_TOOL={tool} tpf cargo test`
+- `TPF_PIPE='grep -E "PASS|FAIL" | tail -5' TPF_LLM_TOOL={tool} tpf psql "$DB" -f query.sql`
 
 ### Chained commands (&&, ;)
 
 Prefix each command separately. Skip ignored commands (cd, source, echo, etc.):
-- `source .env && TPF_PIPE='grep foo' TPF_LLM_TOOL=codex tpf psql "$DB" -c "SELECT *"`
-- `cd /tmp && TPF_LLM_TOOL=codex tpf git status`
-- `TPF_LLM_TOOL=codex tpf cargo fmt && TPF_LLM_TOOL=codex tpf cargo test`
+- `source .env && TPF_PIPE='grep foo' TPF_LLM_TOOL={tool} tpf psql "$DB" -c "SELECT *"`
+- `cd /tmp && TPF_LLM_TOOL={tool} tpf git status`
+- `TPF_LLM_TOOL={tool} tpf cargo fmt && TPF_LLM_TOOL={tool} tpf cargo test`
 
 ### What NOT to wrap
 
@@ -93,15 +95,19 @@ Do NOT prefix: redirections (>, <), logical OR (||), background (&), or subshell
 ### Understanding filtered output
 
 TPF may trim output (remove noise lines, cap line count). When output is truncated, you'll see a note like `[882 total lines, showing first 200]`. If you need the full unfiltered output, use `tpf exec` as a fallback which runs the command through sh -c:
-- `TPF_LLM_TOOL=codex tpf exec 'command here'`
+- `TPF_LLM_TOOL={tool} tpf exec 'command here'`
 
-Failed commands always save full raw output to disk — the path is shown in the error hint."#;
+Failed commands always save full raw output to disk — the path is shown in the error hint."#,
+        tool = tool_name
+    )
+}
 
 #[derive(Debug, Clone, PartialEq)]
 enum Tool {
     Claude,
     Gemini,
     Codex,
+    Copilot,
 }
 
 impl Tool {
@@ -110,6 +116,7 @@ impl Tool {
             Tool::Claude => "claude",
             Tool::Gemini => "gemini",
             Tool::Codex => "codex",
+            Tool::Copilot => "copilot",
         }
     }
 
@@ -118,6 +125,7 @@ impl Tool {
             Tool::Claude => "Claude Code",
             Tool::Gemini => "Gemini CLI",
             Tool::Codex => "Codex CLI",
+            Tool::Copilot => "Copilot",
         }
     }
 
@@ -126,6 +134,7 @@ impl Tool {
             Tool::Claude => h.join(".claude"),
             Tool::Gemini => h.join(".gemini"),
             Tool::Codex => h.join(".codex"),
+            Tool::Copilot => h.join(".copilot"),
         })
     }
 
@@ -134,7 +143,7 @@ impl Tool {
     }
 }
 
-const ALL_TOOLS: [Tool; 3] = [Tool::Claude, Tool::Gemini, Tool::Codex];
+const ALL_TOOLS: [Tool; 4] = [Tool::Claude, Tool::Gemini, Tool::Codex, Tool::Copilot];
 
 fn detect_tools() -> Vec<Tool> {
     ALL_TOOLS
@@ -150,8 +159,9 @@ fn parse_tool_filter(tool_arg: &str) -> Result<Vec<Tool>> {
         "claude" => Ok(vec![Tool::Claude]),
         "gemini" => Ok(vec![Tool::Gemini]),
         "codex" => Ok(vec![Tool::Codex]),
+        "copilot" => Ok(vec![Tool::Copilot]),
         other => anyhow::bail!(
-            "Unknown tool: '{}'. Use: claude, gemini, codex, or all",
+            "Unknown tool: '{}'. Use: claude, gemini, codex, copilot, or all",
             other
         ),
     }
@@ -525,7 +535,7 @@ fn setup_codex() -> Result<String> {
         if content.contains("TPF Token Proxy Filter") {
             result.push_str(&format!("  Already installed in {}", agents_path.display()));
         } else {
-            let new_content = format!("{}\n\n{}\n", content.trim_end(), CODEX_INSTRUCTIONS);
+            let new_content = format!("{}\n\n{}\n", content.trim_end(), &tool_instructions("codex"));
             fs::write(&agents_path, new_content)
                 .with_context(|| format!("Failed to write: {}", agents_path.display()))?;
             result.push_str(&format!(
@@ -538,7 +548,7 @@ fn setup_codex() -> Result<String> {
             fs::create_dir_all(parent)
                 .with_context(|| format!("Failed to create directory: {}", parent.display()))?;
         }
-        fs::write(&agents_path, format!("{}\n", CODEX_INSTRUCTIONS))
+        fs::write(&agents_path, format!("{}\n", &tool_instructions("codex")))
             .with_context(|| format!("Failed to write: {}", agents_path.display()))?;
         result.push_str(&format!("  Created {}", agents_path.display()));
     }
@@ -677,6 +687,50 @@ fn uninstall_gemini() -> Result<String> {
     Ok(result)
 }
 
+fn setup_copilot() -> Result<String> {
+    let home = dirs::home_dir().context("Cannot determine home directory")?;
+    let instructions_dir = home.join(".copilot").join("instructions");
+    let instructions_path = instructions_dir.join("tpf.md");
+
+    if instructions_path.exists() {
+        let content = fs::read_to_string(&instructions_path)
+            .with_context(|| format!("Failed to read: {}", instructions_path.display()))?;
+        if content.contains("TPF Token Proxy Filter") {
+            return Ok(format!(
+                "  Already installed at {}\n  ✓ Copilot ready (no changes)",
+                instructions_path.display()
+            ));
+        }
+    }
+
+    fs::create_dir_all(&instructions_dir)
+        .with_context(|| format!("Failed to create: {}", instructions_dir.display()))?;
+    fs::write(
+        &instructions_path,
+        format!("{}\n", tool_instructions("copilot")),
+    )
+    .with_context(|| format!("Failed to write: {}", instructions_path.display()))?;
+
+    Ok(format!(
+        "  Created {}\n  ✓ Copilot ready",
+        instructions_path.display()
+    ))
+}
+
+fn uninstall_copilot() -> Result<String> {
+    let home = dirs::home_dir().context("Cannot determine home directory")?;
+    let instructions_path = home.join(".copilot").join("instructions").join("tpf.md");
+
+    if !instructions_path.exists() {
+        return Ok("  Copilot: nothing to remove".to_string());
+    }
+
+    fs::remove_file(&instructions_path)
+        .with_context(|| format!("Failed to remove: {}", instructions_path.display()))?;
+
+    Ok(format!("  Removed {}", instructions_path.display()))
+}
+
 fn setup_recipes_dir() {
     let dir = match dirs::home_dir() {
         Some(h) => h.join(".config/tpf/recipes"),
@@ -726,7 +780,7 @@ pub fn init(tool_filter: Option<String>) -> Result<()> {
     if detected.is_empty() {
         println!("No supported LLM tools found.");
         println!(
-            "Looked for: ~/.claude/ (Claude Code), ~/.gemini/ (Gemini CLI), ~/.codex/ (Codex CLI)"
+            "Looked for: ~/.claude/ (Claude Code), ~/.gemini/ (Gemini CLI), ~/.codex/ (Codex CLI), ~/.copilot/ (Copilot)"
         );
         return Ok(());
     }
@@ -763,6 +817,7 @@ pub fn init(tool_filter: Option<String>) -> Result<()> {
             Tool::Claude => setup_claude(),
             Tool::Gemini => setup_gemini(),
             Tool::Codex => setup_codex(),
+            Tool::Copilot => setup_copilot(),
         };
         match result {
             Ok(msg) => println!("{}\n", msg),
@@ -800,6 +855,7 @@ pub fn uninstall(tool_filter: Option<String>) -> Result<()> {
             Tool::Claude => uninstall_claude(),
             Tool::Gemini => uninstall_gemini(),
             Tool::Codex => uninstall_codex(),
+            Tool::Copilot => uninstall_copilot(),
         };
         match result {
             Ok(msg) => {
@@ -977,12 +1033,17 @@ mod tests {
     }
 
     #[test]
-    fn test_codex_instructions_content() {
-        assert!(CODEX_INSTRUCTIONS.contains("TPF_LLM_TOOL=codex tpf git status"));
-        assert!(CODEX_INSTRUCTIONS.contains("NEVER prefix"));
-        assert!(CODEX_INSTRUCTIONS.contains("TPF_PIPE="));
-        assert!(CODEX_INSTRUCTIONS.contains("exact argv"));
-        assert!(CODEX_INSTRUCTIONS.contains("tpf exec"));
+    fn test_tool_instructions_content() {
+        let codex = tool_instructions("codex");
+        assert!(codex.contains("TPF_LLM_TOOL=codex tpf git status"));
+        assert!(codex.contains("NEVER prefix"));
+        assert!(codex.contains("TPF_PIPE="));
+        assert!(codex.contains("exact argv"));
+        assert!(codex.contains("tpf exec"));
+
+        let copilot = tool_instructions("copilot");
+        assert!(copilot.contains("TPF_LLM_TOOL=copilot tpf git status"));
+        assert!(copilot.contains("TPF_LLM_TOOL=copilot tpf cargo test"));
     }
 
     #[test]
