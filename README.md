@@ -161,6 +161,18 @@ The first command gets exact argv via `Command::new()` (no `sh -c`). The pipe pa
 
 When piped, recipe filtering is skipped — the agent already shaped the output with the pipe.
 
+### Stdin Filtering
+
+Filter arbitrary text through the recipe pipeline without running a command. Useful for LLM integrators routing prompt text or log dumps through tpf:
+
+```sh
+echo "$prompt_text" | tpf filter --cmd jest --tool phalanx -v
+# stdout: filtered text
+# stderr: tpf filter: 2356 tokens in, 2148 tokens out, 208 saved (8.8%)
+```
+
+The `--cmd` flag controls recipe matching (e.g. `--cmd jest` matches recipes with `match_command = "^jest"`). Same filter cascade as command output — no hardcoded compression, just recipes.
+
 ## Supported Commands
 
 ### Built-in Filters
