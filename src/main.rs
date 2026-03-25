@@ -13,6 +13,8 @@ mod capture;
 mod cli;
 mod config;
 mod filter;
+mod guide;
+mod starter_recipes;
 mod tracking;
 mod utils;
 
@@ -118,6 +120,8 @@ enum Commands {
         )]
         filename: Option<String>,
     },
+    /// Print agent-friendly usage instructions (for LLM consumption)
+    Guide,
     /// Filter text from stdin through the recipe pipeline
     Filter {
         #[arg(long, help = "Command name for recipe matching (e.g. 'jest', 'psql')")]
@@ -140,6 +144,10 @@ fn main() {
 
     let result = match cli.command {
         None => cli::status::run(),
+        Some(Commands::Guide) => {
+            print!("{}", guide::AGENT_GUIDE);
+            Ok(())
+        }
         Some(Commands::Rewrite { args }) => {
             let cmd = args.join(" ");
             filter::rewrite::run(&cmd)

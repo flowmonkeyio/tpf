@@ -586,7 +586,13 @@ fn build_prompt(
     };
 
     format!(
-        r#"I need you to analyze command output and design filter recipes for TPF (Token Proxy Filter). TPF sits between CLI tools and LLMs — it filters command output before it reaches the context window, saving tokens on every invocation.
+        r#"## TPF Reference
+
+{guide}
+
+---
+
+I need you to analyze command output and design filter recipes for TPF (Token Proxy Filter). TPF sits between CLI tools and LLMs — it filters command output before it reaches the context window, saving tokens on every invocation.
 
 The command `{cmd_pattern}` runs {count} times with avg {avg_tokens} tokens and only {savings_pct:.1}% savings currently. That's a lot of wasted context.
 
@@ -643,6 +649,7 @@ Technical notes on the TOML format:
 - If output becomes empty after filtering, TPF shows "[N lines filtered by recipe 'name']"
 
 Target 50-80% token savings. Be aggressive on noise. Never filter: errors, warnings, status changes, failure messages."#,
+        guide = crate::guide::AGENT_GUIDE,
     )
 }
 

@@ -83,6 +83,51 @@ fn test_rewrite_double_pipe_rejected() {
 }
 
 #[test]
+fn test_guide_prints_instructions() {
+    let output = tpf_bin()
+        .arg("guide")
+        .output()
+        .expect("should run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("TPF (Token Proxy Filter)"));
+    assert!(stdout.contains("Prefix commands with tpf"));
+    assert!(stdout.contains("TPF_PIPE"));
+    assert!(stdout.contains("tpf filter"));
+    assert!(stdout.contains("tpf analyze"));
+    assert!(stdout.contains("tpf recipes"));
+}
+
+#[test]
+fn test_filter_stdin() {
+    use std::process::Stdio;
+    use std::io::Write;
+
+    let mut child = tpf_bin()
+        .args(["filter", "--cmd", "test-cmd", "-v"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("should spawn");
+
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"line1\nline2\nline3\n")
+        .expect("write stdin");
+
+    let output = child.wait_with_output().expect("should complete");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("line1"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("tpf filter"));
+    assert!(stderr.contains("tokens"));
+}
+
+#[test]
 fn test_echo_passthrough() {
     let output = tpf_bin()
         .args(["echo", "hello"])

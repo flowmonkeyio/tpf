@@ -677,6 +677,30 @@ fn uninstall_gemini() -> Result<String> {
     Ok(result)
 }
 
+fn setup_recipes_dir() {
+    let dir = match dirs::home_dir() {
+        Some(h) => h.join(".config/tpf/recipes"),
+        None => return,
+    };
+    if let Err(e) = fs::create_dir_all(&dir) {
+        eprintln!("  Warning: could not create recipes dir: {}", e);
+        return;
+    }
+
+    let starter_path = dir.join("_starter.toml");
+    if !starter_path.exists() && dir_is_empty(&dir) {
+        if fs::write(&starter_path, crate::starter_recipes::STARTER_RECIPE).is_ok() {
+            println!("Created starter recipes: {}", starter_path.display());
+        }
+    }
+}
+
+fn dir_is_empty(path: &std::path::Path) -> bool {
+    fs::read_dir(path)
+        .map(|mut d| d.next().is_none())
+        .unwrap_or(true)
+}
+
 pub fn init(tool_filter: Option<String>) -> Result<()> {
     println!("tpf init — setting up LLM tool adapters\n");
 
@@ -749,11 +773,15 @@ pub fn init(tool_filter: Option<String>) -> Result<()> {
         }
     }
 
+    // Create recipes directory with starter example
+    setup_recipes_dir();
+
     if any_error {
         println!("Done (with errors). Check messages above.");
     } else {
         println!("Done. Token savings will be tracked automatically.");
         println!("Run `tpf gain` after a few commands to see your savings.");
+        println!("Run `tpf guide` to see agent usage instructions.");
     }
 
     Ok(())
