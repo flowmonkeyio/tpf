@@ -688,7 +688,7 @@ fn setup_recipes_dir() {
     }
 
     let starter_path = dir.join("_starter.toml");
-    if !starter_path.exists() && dir_is_empty(&dir) {
+    if !starter_path.exists() {
         if fs::write(&starter_path, crate::starter_recipes::STARTER_RECIPE).is_ok() {
             println!("Created starter recipes: {}", starter_path.display());
         }
