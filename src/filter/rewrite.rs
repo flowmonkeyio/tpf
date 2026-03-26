@@ -13,8 +13,12 @@ use super::registry;
 pub fn run(cmd: &str) -> Result<()> {
     let config = Config::load()?;
     let excluded = &config.hooks.exclude_commands;
+    let tpf_bin = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(String::from))
+        .unwrap_or_else(|| "tpf".to_string());
 
-    match registry::rewrite_command(cmd, excluded) {
+    match registry::rewrite_command_with_bin(cmd, excluded, &tpf_bin) {
         Some(rewritten) => {
             print!("{}", rewritten);
             Ok(())

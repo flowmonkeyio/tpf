@@ -12,6 +12,10 @@ fn tpf_bin() -> Command {
     cmd
 }
 
+fn tpf_bin_path() -> &'static str {
+    env!("CARGO_BIN_EXE_tpf")
+}
+
 #[test]
 fn test_version() {
     let output = tpf_bin().arg("--version").output().expect("should run");
@@ -28,7 +32,7 @@ fn test_rewrite_git_status() {
         .expect("should run");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(stdout.trim(), "tpf git status");
+    assert_eq!(stdout.trim(), format!("{} git status", tpf_bin_path()));
 }
 
 #[test]
@@ -39,7 +43,7 @@ fn test_rewrite_unsupported_proxied() {
         .expect("should run");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(stdout.trim(), "tpf python x.py");
+    assert_eq!(stdout.trim(), format!("{} python x.py", tpf_bin_path()));
 }
 
 #[test]
@@ -50,7 +54,7 @@ fn test_rewrite_pipe_accepted() {
         .expect("should run");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(stdout.trim(), "TPF_PIPE='head' tpf git log");
+    assert_eq!(stdout.trim(), format!("TPF_PIPE='head' {} git log", tpf_bin_path()));
 }
 
 #[test]

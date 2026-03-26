@@ -16,14 +16,21 @@ fn tpf_bin() -> Command {
     cmd
 }
 
+fn tpf_bin_path() -> &'static str {
+    env!("CARGO_BIN_EXE_tpf")
+}
+
 /// Run `tpf rewrite <cmd>` and return Some(stdout) on success, None on exit 1.
+/// Output is normalized: the full binary path is replaced with bare "tpf" so
+/// test assertions stay readable and don't depend on the build directory.
 fn rewrite(cmd: &str) -> Option<String> {
     let words: Vec<&str> = cmd.split_whitespace().collect();
     let mut args = vec!["rewrite"];
     args.extend(words);
     let output = tpf_bin().args(&args).output().expect("tpf should run");
     if output.status.success() {
-        Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Some(raw.replace(tpf_bin_path(), "tpf"))
     } else {
         None
     }

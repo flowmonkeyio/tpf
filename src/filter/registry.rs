@@ -96,13 +96,19 @@ pub fn filter_output(
 }
 
 pub fn rewrite_command(cmd: &str, excluded: &[String]) -> Option<String> {
+    rewrite_command_with_bin(cmd, excluded, "tpf")
+}
+
+pub fn rewrite_command_with_bin(cmd: &str, excluded: &[String], tpf_bin: &str) -> Option<String> {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return None;
     }
 
-    // Skip if already prefixed with tpf
-    if trimmed.starts_with("tpf ") || trimmed == "tpf" {
+    // Skip if already prefixed with tpf (bare or full path)
+    if trimmed.starts_with("tpf ") || trimmed == "tpf"
+        || trimmed.starts_with(&format!("{} ", tpf_bin)) || trimmed == tpf_bin
+    {
         return None;
     }
 
@@ -117,7 +123,7 @@ pub fn rewrite_command(cmd: &str, excluded: &[String]) -> Option<String> {
 
     // Single segment (no && or ;) — use pipeline rewrite directly
     if chain.len() == 1 {
-        return rewrite_pipeline(trimmed, excluded);
+        return rewrite_pipeline(trimmed, excluded, tpf_bin);
     }
 
     // Multi-segment: rewrite each independently, pass through unrewritable ones
@@ -130,7 +136,7 @@ pub fn rewrite_command(cmd: &str, excluded: &[String]) -> Option<String> {
             parts.push(String::new());
             continue;
         }
-        match rewrite_pipeline(seg, excluded) {
+        match rewrite_pipeline(seg, excluded, tpf_bin) {
             Some(r) => {
                 any_rewritten = true;
                 parts.push(r);
@@ -158,22 +164,22 @@ pub fn rewrite_command(cmd: &str, excluded: &[String]) -> Option<String> {
 /// Single commands: direct rewrite (`tpf git status`).
 /// Piped commands: `TPF_PIPE` env var for exact argv on first command,
 /// falling back to `tpf exec` for sudo (which resets env).
-fn rewrite_pipeline(cmd: &str, excluded: &[String]) -> Option<String> {
+fn rewrite_pipeline(cmd: &str, excluded: &[String], tpf_bin: &str) -> Option<String> {
     let segments = split_pipeline(cmd);
     let first = segments[0].trim();
 
-    rewrite_single(first, excluded)?; // Gate: first segment must be rewritable
+    rewrite_single(first, excluded, tpf_bin)?; // Gate: first segment must be rewritable
 
     if segments.len() == 1 {
-        rewrite_single(first, excluded) // No pipes — direct path
+        rewrite_single(first, excluded, tpf_bin) // No pipes — direct path
     } else {
         let rest: Vec<&str> = segments[1..].iter().map(|s| s.trim()).collect();
         let pipe_cmd = rest.join(" | ");
-        let rewritten_first = rewrite_single(first, excluded)?;
+        let rewritten_first = rewrite_single(first, excluded, tpf_bin)?;
 
         // sudo resets env vars — fall back to exec for sudo + pipe
         if first.starts_with("sudo ") || first == "sudo" {
-            Some(format!("tpf exec {}", crate::utils::shell_quote(cmd)))
+            Some(format!("{} exec {}", tpf_bin, crate::utils::shell_quote(cmd)))
         } else {
             Some(format!(
                 "TPF_PIPE={} {}",
@@ -184,7 +190,7 @@ fn rewrite_pipeline(cmd: &str, excluded: &[String]) -> Option<String> {
     }
 }
 
-fn rewrite_single(cmd: &str, excluded: &[String]) -> Option<String> {
+fn rewrite_single(cmd: &str, excluded: &[String], tpf_bin: &str) -> Option<String> {
     if cmd.is_empty() {
         return None;
     }
@@ -209,9 +215,9 @@ fn rewrite_single(cmd: &str, excluded: &[String]) -> Option<String> {
     }
 
     if prefix.is_empty() {
-        Some(format!("tpf {}", stripped))
+        Some(format!("{} {}", tpf_bin, stripped))
     } else {
-        Some(format!("{}tpf {}", prefix, stripped))
+        Some(format!("{}{} {}", prefix, tpf_bin, stripped))
     }
 }
 
