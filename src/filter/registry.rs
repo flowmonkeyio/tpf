@@ -91,7 +91,7 @@ pub fn filter_output(
         Classification::Supported { ref category } => {
             (apply_filter(category, cmd, output), "stub".to_string())
         }
-        _ => (output.to_string(), "passthrough".to_string()),
+        _ => (strip_ansi(output), "passthrough".to_string()),
     }
 }
 

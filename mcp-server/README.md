@@ -1,0 +1,81 @@
+# tpf MCP Server
+
+MCP server that provides a `tpf_read` tool for Claude Code. Reads files through tpf's recipe pipeline to compress content before it enters the context window.
+
+## Install
+
+```sh
+cd mcp-server
+npm install
+```
+
+## Setup
+
+Add to your project's `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "tpf": {
+      "command": "node",
+      "args": ["/absolute/path/to/tpf/mcp-server/index.js"],
+      "env": {
+        "TPF_PATH": "/absolute/path/to/tpf"
+      }
+    }
+  }
+}
+```
+
+`TPF_PATH` is optional — the server auto-detects tpf via `which tpf` or `~/.cargo/bin/tpf`.
+
+After adding, restart your IDE (VSCode, Cursor, etc.) to load the MCP server.
+
+## Tool: `tpf_read`
+
+Reads a file with tpf token compression. Accepts:
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `file_path` | string | yes | Absolute path to the file |
+| `offset` | number | no | Start line number (1-based) |
+| `limit` | number | no | Number of lines to read |
+
+Returns numbered lines (like `cat -n`) filtered through tpf recipes matching `--cmd read`.
+
+### When to use `tpf_read` vs `Read`
+
+| Scenario | Tool | Why |
+|----------|------|-----|
+| Exploring code you won't edit | `tpf_read` | Saves tokens, structure preserved |
+| Scanning docs, logs, configs | `tpf_read` | Savings depend on your recipes |
+| File you will immediately edit | `Read` | Edit tool needs exact original content |
+
+## CLAUDE.md prompt
+
+See the [Agent Prompt](../README.md#agent-prompt) section in the main README for a complete prompt covering both `tpf_read` and command-line filtering. Copy it into your project's `CLAUDE.md` or `AGENTS.md`.
+
+## Recipes
+
+The MCP server uses recipes from `~/.config/tpf/recipes/`. To customize compression:
+
+```sh
+# List active recipes
+tpf recipes
+
+# Validate all regex patterns
+tpf recipes --validate
+```
+
+Create or edit recipes in `~/.config/tpf/recipes/*.toml`. Recipes with `match_command = "^read"` control MCP server behavior.
+
+## Savings tracking
+
+All reads are tracked in tpf's analytics:
+
+```sh
+tpf gain           # see overall savings
+tpf gain --history # see recent reads with per-file savings
+```
+
+MCP reads appear as `filter read` in the dashboard.

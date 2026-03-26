@@ -6,8 +6,8 @@
 
 use anyhow::Result;
 
-use crate::config::Config;
 use super::registry;
+use crate::config::Config;
 
 /// Rewrite a command for hook adapters. Prints rewritten command or exits 1.
 pub fn run(cmd: &str) -> Result<()> {

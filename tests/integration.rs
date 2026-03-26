@@ -84,10 +84,7 @@ fn test_rewrite_double_pipe_rejected() {
 
 #[test]
 fn test_guide_prints_instructions() {
-    let output = tpf_bin()
-        .arg("guide")
-        .output()
-        .expect("should run");
+    let output = tpf_bin().arg("guide").output().expect("should run");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("TPF (Token Proxy Filter)"));
@@ -100,8 +97,8 @@ fn test_guide_prints_instructions() {
 
 #[test]
 fn test_filter_stdin() {
-    use std::process::Stdio;
     use std::io::Write;
+    use std::process::Stdio;
 
     let mut child = tpf_bin()
         .args(["filter", "--cmd", "test-cmd", "-v"])

@@ -408,8 +408,8 @@ fn process_output(
 ) -> Result<()> {
     let project_path = utils::resolve_project_root();
 
-    // When piped, the agent already shaped the output — skip recipe filtering,
-    // but still strip ANSI codes (invisible bytes that waste tokens)
+    // When piped, skip recipe filtering — the agent explicitly piped to control
+    // output size (e.g. `| head -120`). Applying max_lines would truncate further.
     let (filtered, filter_type) = if result.piped {
         (utils::strip_ansi(&result.raw), "piped".to_string())
     } else {

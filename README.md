@@ -177,6 +177,29 @@ echo "$prompt_text" | tpf filter --cmd jest --tool phalanx -v
 
 The `--cmd` flag controls recipe matching (e.g. `--cmd jest` matches recipes with `match_command = "^jest"`). Same filter cascade as command output — no hardcoded compression, just recipes.
 
+## MCP Server (Claude Code)
+
+tpf includes an MCP server that provides a `tpf_read` tool — a drop-in replacement for Claude Code's built-in `Read` tool that compresses file content through tpf recipes before it enters the context window.
+
+```sh
+cd mcp-server && npm install
+```
+
+Add to your project's `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "tpf": {
+      "command": "node",
+      "args": ["/path/to/tpf/mcp-server/index.js"]
+    }
+  }
+}
+```
+
+Add the [agent prompt](#agent-prompt) to your `CLAUDE.md` to teach agents how to use both `tpf_read` and tpf command filtering. Savings depend on your `read` recipes — the MCP server passes `--cmd read` and lets the recipe pipeline handle compression. See [mcp-server/README.md](mcp-server/README.md) for setup and recipe details.
+
 ## Supported Commands
 
 ### Built-in Filters
@@ -382,6 +405,29 @@ Override the database path per-session:
 ```sh
 TPF_DB_PATH=/tmp/test.db tpf git status
 ```
+
+## Agent Prompt
+
+Copy this block into your project's `CLAUDE.md`, `AGENTS.md`, or equivalent. Remove the MCP section if you haven't set up the MCP server.
+
+````markdown
+## tpf
+
+tpf is installed as a CLI proxy and MCP server that compresses command output and file reads before they enter your context window.
+
+**Reading files:** Use `tpf_read` (MCP tool) instead of `Read` for any file you are NOT planning to edit. Same parameters: file_path, offset, limit. Use `Read` only when you will immediately `Edit` that file — `Edit` needs exact original content.
+
+**Running commands:** Prefix with `tpf`: `tpf git status`, `tpf cargo test`, `tpf ls -la`.
+Never prefix: cd, echo, cat, head, tail, mkdir, rm, mv, cp, chmod, pwd, export, source, touch, which, true, false.
+
+**Pipes:** `TPF_PIPE='head -20' tpf git log --oneline`. Recipe filtering is skipped — the pipe already shapes output.
+
+**Chains:** Prefix each: `source .env && tpf psql "$DB" -c "SELECT *"`.
+
+**Don't prefix:** redirections (>, <), || , &, $(), backticks.
+
+**Truncated output:** tpf may truncate. Failed commands save full output to a tee file — path shown in the error hint.
+````
 
 ## Architecture
 
