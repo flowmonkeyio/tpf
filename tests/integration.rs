@@ -12,10 +12,6 @@ fn tpf_bin() -> Command {
     cmd
 }
 
-fn tpf_bin_path() -> &'static str {
-    env!("CARGO_BIN_EXE_tpf")
-}
-
 #[test]
 fn test_version() {
     let output = tpf_bin().arg("--version").output().expect("should run");
@@ -32,7 +28,7 @@ fn test_rewrite_git_status() {
         .expect("should run");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(stdout.trim(), format!("{} git status", tpf_bin_path()));
+    assert_eq!(stdout.trim(), "tpf git status");
 }
 
 #[test]
@@ -43,7 +39,7 @@ fn test_rewrite_unsupported_proxied() {
         .expect("should run");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(stdout.trim(), format!("{} python x.py", tpf_bin_path()));
+    assert_eq!(stdout.trim(), "tpf python x.py");
 }
 
 #[test]
@@ -54,7 +50,7 @@ fn test_rewrite_pipe_accepted() {
         .expect("should run");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(stdout.trim(), format!("TPF_PIPE='head' {} git log", tpf_bin_path()));
+    assert_eq!(stdout.trim(), "TPF_PIPE='head' tpf git log");
 }
 
 #[test]
@@ -88,10 +84,7 @@ fn test_rewrite_double_pipe_rejected() {
 
 #[test]
 fn test_guide_prints_instructions() {
-    let output = tpf_bin()
-        .arg("guide")
-        .output()
-        .expect("should run");
+    let output = tpf_bin().arg("guide").output().expect("should run");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("TPF (Token Proxy Filter)"));
@@ -104,8 +97,8 @@ fn test_guide_prints_instructions() {
 
 #[test]
 fn test_filter_stdin() {
-    use std::process::Stdio;
     use std::io::Write;
+    use std::process::Stdio;
 
     let mut child = tpf_bin()
         .args(["filter", "--cmd", "test-cmd", "-v"])

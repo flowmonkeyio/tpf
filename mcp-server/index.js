@@ -71,11 +71,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       // Add line numbers (like cat -n)
       const numbered = slice.map((line, i) => `${String(offset + i + 1).padStart(6)} ${line}`).join('\n');
 
-      // Code files: safe compression (trailing whitespace only)
-      // Non-code files: aggressive compression (comments, indentation, blank lines)
-      const CODE_EXTS = /\.(js|ts|jsx|tsx|mjs|cjs|py|rs|go|java|c|cpp|h|hpp|rb|php|swift|kt|cs|vue|svelte)$/;
-      const cmd = CODE_EXTS.test(args.file_path) ? 'read-code' : 'read-doc';
-      const result = filterThroughTpf(numbered, cmd);
+      const result = filterThroughTpf(numbered, 'read');
 
       return { content: [{ type: 'text', text: result }] };
     } catch (e) {
