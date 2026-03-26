@@ -1,6 +1,6 @@
 # tpf MCP Server
 
-MCP server that provides a `tpf_read` tool for Claude Code. Reads files through tpf's recipe pipeline to compress content before it enters the context window — saving 5-40% tokens per file read.
+MCP server that provides a `tpf_read` tool for Claude Code. Reads files through tpf's recipe pipeline to compress content before it enters the context window.
 
 ## Install
 
@@ -41,19 +41,14 @@ Reads a file with tpf token compression. Accepts:
 | `offset` | number | no | Start line number (1-based) |
 | `limit` | number | no | Number of lines to read |
 
-Returns numbered lines (like `cat -n`) filtered through tpf recipes.
-
-### File type routing
-
-- **Code files** (`.js`, `.ts`, `.py`, `.rs`, `.go`, etc.) — `read-code` recipe: strips comments, JSDoc, blank lines. 15-40% savings.
-- **Non-code files** (`.md`, `.json`, `.yaml`, `.log`, etc.) — `read-doc` recipe: strips markdown formatting, blockquotes, table borders, collapses whitespace. 5-9% savings.
+Returns numbered lines (like `cat -n`) filtered through tpf recipes matching `--cmd read`.
 
 ### When to use `tpf_read` vs `Read`
 
 | Scenario | Tool | Why |
 |----------|------|-----|
 | Exploring code you won't edit | `tpf_read` | Saves tokens, structure preserved |
-| Scanning docs, logs, configs | `tpf_read` | Best savings on markdown/JSON |
+| Scanning docs, logs, configs | `tpf_read` | Savings depend on your recipes |
 | File you will immediately edit | `Read` | Edit tool needs exact original content |
 
 ## CLAUDE.md prompt
@@ -82,7 +77,7 @@ tpf recipes
 tpf recipes --validate
 ```
 
-Create or edit recipes in `~/.config/tpf/recipes/*.toml`. The `read-code` and `read-doc` recipes in `code-reads.toml` control MCP server behavior.
+Create or edit recipes in `~/.config/tpf/recipes/*.toml`. Recipes with `match_command = "^read"` control MCP server behavior.
 
 ## Savings tracking
 
@@ -93,4 +88,4 @@ tpf gain           # see overall savings
 tpf gain --history # see recent reads with per-file savings
 ```
 
-MCP reads appear as `filter read-code` or `filter read-doc` in the dashboard.
+MCP reads appear as `filter read` in the dashboard.

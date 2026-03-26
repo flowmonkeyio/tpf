@@ -206,7 +206,7 @@ file you are NOT planning to edit. Only use `Read` when you will immediately edi
 that file — `Edit` requires exact original content that `tpf_read` strips.
 ```
 
-**Savings:** 15-40% on code files (strips comments, JSDoc, blank lines), 5-9% on docs/configs (strips markdown formatting, collapses whitespace). See [mcp-server/README.md](mcp-server/README.md) for full setup and recipe details.
+**Savings** depend on your `read` recipes — the MCP server passes `--cmd read` and lets the recipe pipeline handle compression. See [mcp-server/README.md](mcp-server/README.md) for setup and recipe details.
 
 ## Supported Commands
 
@@ -385,7 +385,7 @@ For commands where `TPF_PIPE` doesn't apply (e.g., sudo + pipe), or when you nee
 tpf exec 'sudo git log | head'
 ```
 
-`tpf exec` runs the entire string through `sh -c` and captures the final output. Recipe filtering applies to all output, including piped commands — the pipe narrows the content, then recipes compress what remains.
+`tpf exec` runs the entire string through `sh -c` and captures the final output. Recipe filtering is skipped for piped/exec commands since the pipeline already shapes the output.
 
 ## Configuration
 
