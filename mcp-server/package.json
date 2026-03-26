@@ -1,0 +1,11 @@
+{
+  "name": "tpf-mcp",
+  "version": "1.0.0",
+  "type": "module",
+  "bin": {
+    "tpf-mcp": "./index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0"
+  }
+}
