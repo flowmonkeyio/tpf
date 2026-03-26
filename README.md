@@ -163,8 +163,6 @@ TPF_PIPE='grep -E "PASS|FAIL"' tpf cargo test
 
 The first command gets exact argv via `Command::new()` (no `sh -c`). The pipe part runs separately. This avoids the quoting pain that would come from wrapping everything in `sh -c '...'`.
 
-When piped, recipe filtering is skipped — the agent already shaped the output with the pipe.
-
 ### Stdin Filtering
 
 Filter arbitrary text through the recipe pipeline without running a command. Useful for LLM integrators routing prompt text or log dumps through tpf:
@@ -176,6 +174,37 @@ echo "$prompt_text" | tpf filter --cmd jest --tool phalanx -v
 ```
 
 The `--cmd` flag controls recipe matching (e.g. `--cmd jest` matches recipes with `match_command = "^jest"`). Same filter cascade as command output — no hardcoded compression, just recipes.
+
+## MCP Server (Claude Code)
+
+tpf includes an MCP server that provides a `tpf_read` tool — a drop-in replacement for Claude Code's built-in `Read` tool that compresses file content through tpf recipes before it enters the context window.
+
+```sh
+cd mcp-server && npm install
+```
+
+Add to your project's `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "tpf": {
+      "command": "node",
+      "args": ["/path/to/tpf/mcp-server/index.js"]
+    }
+  }
+}
+```
+
+Then add this to your `CLAUDE.md` so agents default to it:
+
+```
+**tpf_read MCP tool:** Use `tpf_read` instead of the built-in `Read` tool for any
+file you are NOT planning to edit. Only use `Read` when you will immediately edit
+that file — `Edit` requires exact original content that `tpf_read` strips.
+```
+
+**Savings:** 15-40% on code files (strips comments, JSDoc, blank lines), 5-9% on docs/configs (strips markdown formatting, collapses whitespace). See [mcp-server/README.md](mcp-server/README.md) for full setup and recipe details.
 
 ## Supported Commands
 
@@ -354,7 +383,7 @@ For commands where `TPF_PIPE` doesn't apply (e.g., sudo + pipe), or when you nee
 tpf exec 'sudo git log | head'
 ```
 
-`tpf exec` runs the entire string through `sh -c` and captures the final output. Recipe filtering is skipped for piped/exec commands since the pipeline already shapes the output.
+`tpf exec` runs the entire string through `sh -c` and captures the final output. Recipe filtering applies to all output, including piped commands — the pipe narrows the content, then recipes compress what remains.
 
 ## Configuration
 

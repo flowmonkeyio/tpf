@@ -408,18 +408,14 @@ fn process_output(
 ) -> Result<()> {
     let project_path = utils::resolve_project_root();
 
-    // When piped, the agent already shaped the output — skip recipe filtering,
-    // but still strip ANSI codes (invisible bytes that waste tokens)
-    let (filtered, filter_type) = if result.piped {
-        (utils::strip_ansi(&result.raw), "piped".to_string())
-    } else {
-        filter::registry::filter_output(
-            &result.classify_cmd,
-            &result.raw,
-            recipe_book,
-            &project_path,
-        )
-    };
+    // Always apply recipe filtering, even on piped output.
+    // The pipe narrows content (e.g. tail -20), recipes compress what remains.
+    let (filtered, filter_type) = filter::registry::filter_output(
+        &result.classify_cmd,
+        &result.raw,
+        recipe_book,
+        &project_path,
+    );
 
     let hint = if result.exit_code != 0 {
         capture::tee::tee_and_hint(&result.raw, &result.slug, result.exit_code, &config.tee)
