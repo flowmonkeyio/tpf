@@ -53,17 +53,7 @@ Returns numbered lines (like `cat -n`) filtered through tpf recipes matching `--
 
 ## CLAUDE.md prompt
 
-Add this to your project's `CLAUDE.md` or `AGENTS.md` so agents default to `tpf_read`:
-
-```
-**tpf_read MCP tool:** Available via MCP server. Compresses file content to save
-context tokens. **Use `tpf_read` instead of the built-in `Read` tool for any file
-you are NOT planning to edit.** This includes docs, logs, configs, architecture
-files, and source code you're scanning for context. Only use the built-in `Read`
-tool when you will immediately edit that file with the `Edit` tool — `Edit` requires
-exact original content that `tpf_read` strips. When exploring a codebase or reviewing
-multiple files, always prefer `tpf_read`.
-```
+See the [Agent Prompt](../README.md#agent-prompt) section in the main README for a complete prompt covering both `tpf_read` and command-line filtering. Copy it into your project's `CLAUDE.md` or `AGENTS.md`.
 
 ## Recipes
 
