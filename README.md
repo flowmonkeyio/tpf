@@ -163,6 +163,8 @@ TPF_PIPE='grep -E "PASS|FAIL"' tpf cargo test
 
 The first command gets exact argv via `Command::new()` (no `sh -c`). The pipe part runs separately. This avoids the quoting pain that would come from wrapping everything in `sh -c '...'`.
 
+When piped, recipe filtering is skipped — the agent already shaped the output with the pipe.
+
 ### Stdin Filtering
 
 Filter arbitrary text through the recipe pipeline without running a command. Useful for LLM integrators routing prompt text or log dumps through tpf:
