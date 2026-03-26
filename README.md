@@ -408,83 +408,25 @@ TPF_DB_PATH=/tmp/test.db tpf git status
 
 ## Agent Prompt
 
-Copy this block into your project's `CLAUDE.md`, `AGENTS.md`, or equivalent. It teaches agents how to use tpf correctly — both the MCP `tpf_read` tool and command-line filtering. Remove sections that don't apply (e.g. MCP if you haven't set it up).
+Copy this block into your project's `CLAUDE.md`, `AGENTS.md`, or equivalent. Remove the MCP section if you haven't set up the MCP server.
 
 ````markdown
-## tpf — Token Proxy Filter
+## tpf
 
-tpf intercepts command output and file reads, stripping noise before it reaches your
-context window. Your arguments pass through exactly — no quoting changes, no shell layer.
+tpf is installed as a CLI proxy and MCP server that compresses command output and file reads before they enter your context window.
 
-### Reading files: use `tpf_read` (MCP tool)
+**Reading files:** Use `tpf_read` (MCP tool) instead of `Read` for any file you are NOT planning to edit. Same parameters: file_path, offset, limit. Use `Read` only when you will immediately `Edit` that file — `Edit` needs exact original content.
 
-Use `tpf_read` instead of the built-in `Read` tool for any file you are NOT planning
-to edit. This includes docs, logs, configs, architecture files, and source code you're
-scanning for context. `tpf_read` compresses content through recipes, saving tokens.
+**Running commands:** Prefix with `tpf`: `tpf git status`, `tpf cargo test`, `tpf ls -la`.
+Never prefix: cd, echo, cat, head, tail, mkdir, rm, mv, cp, chmod, pwd, export, source, touch, which, true, false.
 
-**Only use the built-in `Read` when you will immediately edit that file** — the `Edit`
-tool requires exact original content that `tpf_read` may strip.
+**Pipes:** `TPF_PIPE='head -20' tpf git log --oneline`. Recipe filtering is skipped — the pipe already shapes output.
 
-`tpf_read` accepts the same parameters as `Read`: `file_path` (required), `offset`
-(1-based line number), and `limit` (number of lines).
+**Chains:** Prefix each: `source .env && tpf psql "$DB" -c "SELECT *"`.
 
-### Running commands: prefix with `tpf`
+**Don't prefix:** redirections (>, <), || , &, $(), backticks.
 
-```
-tpf git status
-tpf cargo test
-tpf rg "pattern" src/
-tpf ls -la
-```
-
-**Never prefix these** (side-effect-only or built-in equivalents):
-cd, echo, cat, head, tail, mkdir, rm, mv, cp, chmod, pwd, export, source,
-set, unset, alias, read, printf, test, true, false, which, touch.
-
-### Piped commands: use TPF_PIPE
-
-When piping, set `TPF_PIPE` with the pipe part. The first command keeps exact argv.
-Recipe filtering is skipped for piped output — the pipe already shapes the output.
-
-```
-TPF_PIPE='head -20' tpf git log --oneline
-TPF_PIPE='grep FAILED' tpf cargo test
-TPF_PIPE='grep -E "PASS|FAIL" | tail -5' tpf cargo test 2>&1
-```
-
-### Chained commands (&&, ;)
-
-Prefix each command separately. Skip ignored commands.
-
-```
-source .env && tpf psql "$DB" -c "SELECT *"
-cd /tmp && tpf git status
-tpf cargo fmt && tpf cargo test
-```
-
-### Do NOT prefix
-
-Redirections (>, <), logical OR (||), background (&), subshells ($(), backticks).
-
-### Filter arbitrary text from stdin
-
-```
-echo "$text" | tpf filter --cmd jest
-```
-
-### Fallback: tpf exec
-
-For commands needing full shell interpretation (e.g. sudo + pipe):
-
-```
-tpf exec 'sudo git log | head'
-```
-
-### Understanding filtered output
-
-tpf may truncate output. You'll see notes like `[882 total lines, showing first 200]`.
-Failed commands save full raw output to a tee file — the path is shown in the error hint.
-If you need the full output, read the tee file path shown in the hint.
+**Truncated output:** tpf may truncate. Failed commands save full output to a tee file — path shown in the error hint.
 ````
 
 ## Architecture
