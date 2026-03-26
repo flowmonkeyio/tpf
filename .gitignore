@@ -2,3 +2,4 @@
 *.db
 *.db-wal
 *.db-shm
+mcp-server/node_modules/
