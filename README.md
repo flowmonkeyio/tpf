@@ -343,6 +343,8 @@ In interactive mode (`--ai` without `--save`), Claude launches as a chat session
 
 ```sh
 tpf summary                     # compact: all time + last 24h + last hour
+tpf summary --watch             # live refresh every 10s
+tpf summary --watch --interval 5  # refresh every 5s
 tpf top                         # top 10 commands by token spend
 tpf top --limit 20              # top 20
 ```
