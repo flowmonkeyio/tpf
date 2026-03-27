@@ -135,8 +135,14 @@ enum Commands {
         tool: Option<String>,
         #[arg(long, help = "Filter by project", num_args = 0..=1, default_missing_value = ".")]
         project: Option<String>,
-        #[arg(long, help = "Live refresh (seconds, default 10)", num_args = 0..=1, default_missing_value = "10")]
-        watch: Option<u64>,
+        #[arg(long, help = "Live refresh")]
+        watch: bool,
+        #[arg(
+            long,
+            default_value = "10",
+            help = "Refresh interval in seconds (use with --watch)"
+        )]
+        interval: u64,
     },
     /// Top commands by token spend
     Top {
@@ -219,7 +225,8 @@ fn main() {
             tool,
             project,
             watch,
-        }) => run_summary(tool, project, watch),
+            interval,
+        }) => run_summary(tool, project, watch, interval),
         Some(Commands::Top {
             limit,
             tool,
@@ -358,7 +365,12 @@ fn filter_stdin(cmd: Option<String>, tool: Option<String>, verbose: bool) -> Res
     Ok(())
 }
 
-fn run_summary(tool: Option<String>, project: Option<String>, watch: Option<u64>) -> Result<()> {
+fn run_summary(
+    tool: Option<String>,
+    project: Option<String>,
+    watch: bool,
+    interval: u64,
+) -> Result<()> {
     let project = project.map(|p| {
         if p == "." {
             utils::resolve_project_root()
@@ -371,7 +383,7 @@ fn run_summary(tool: Option<String>, project: Option<String>, watch: Option<u64>
         .with_tool(tool)
         .with_project(project);
 
-    if let Some(interval) = watch {
+    if watch {
         let secs = if interval == 0 { 10 } else { interval };
         loop {
             print!("\x1B[2J\x1B[H");
