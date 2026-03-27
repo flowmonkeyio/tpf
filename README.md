@@ -115,7 +115,13 @@ tpf git status
 tpf cargo test
 tpf git log --oneline -20
 
-# See your savings
+# Quick savings check
+tpf summary
+
+# Top token-hungry commands
+tpf top
+
+# Full analytics dashboard
 tpf gain
 
 # Print agent instructions (any LLM can run this to learn tpf)
@@ -179,7 +185,15 @@ The `--cmd` flag controls recipe matching (e.g. `--cmd jest` matches recipes wit
 
 ## MCP Server (Claude Code)
 
-tpf includes an MCP server that provides a `tpf_read` tool — a drop-in replacement for Claude Code's built-in `Read` tool that compresses file content through tpf recipes before it enters the context window.
+tpf includes an MCP server with three tools that reduce file read and search tokens:
+
+| Tool | Purpose | Savings | When to use |
+|------|---------|---------|-------------|
+| `tpf_context` | Compressed file read (strips comments, docstrings, types, whitespace) | 40-70% | Exploring code you won't edit |
+| `tpf_skeleton` | Ultra-compressed read (signatures only, bodies replaced) | 70-90% | Understanding module API surface |
+| `tpf_search` | Compressed grep results | 30-60% | Exploratory searches across codebase |
+
+All three are **read-only** — never use them for files you plan to edit (use the built-in `Read` tool for that).
 
 ```sh
 cd mcp-server && npm install
@@ -198,7 +212,35 @@ Add to your project's `.mcp.json`:
 }
 ```
 
-Add the [agent prompt](#agent-prompt) to your `CLAUDE.md` to teach agents how to use both `tpf_read` and tpf command filtering. Savings depend on your `read` recipes — the MCP server passes `--cmd read` and lets the recipe pipeline handle compression. See [mcp-server/README.md](mcp-server/README.md) for setup and recipe details.
+### Language-aware compression
+
+The MCP server routes files by extension to language-specific recipes:
+
+| Extensions | Recipe | What's stripped |
+|------------|--------|----------------|
+| `.js/.ts/.tsx/.jsx` | `code-js` | Comments, JSDoc, console.log, Tailwind classes, SVGs, TS interfaces, base64 |
+| `.py` | `code-py` | `#` comments, docstrings, type hints, print/logger/assert |
+| `.rs` | `code-rs` | Doc comments, block comments, long panic/assert messages |
+| `.md/.json/.yaml/.toml` | `doc-compress` | Markdown formatting, table separators, whitespace |
+| Other code | `code-generic` | `//` and `#` comments, block comments, indentation |
+
+### Skeletonization
+
+`tpf_skeleton` goes further than minification — it uses **esbuild** (JS/TS) and **Python's ast module** (Python) to strip function bodies entirely, leaving only signatures:
+
+```
+// Input (auth.ts)                    // Output (tpf_skeleton)
+export async function login(          export async function login(
+  user: string,                         user: string,
+  pass: string                          pass: string
+): Promise<Session> {                 ): Promise<Session> { /* ... */ }
+  const hash = await bcrypt...
+  const session = db.create...        export function logout(
+  return session;                       token: string
+}                                     ) { /* ... */ }
+```
+
+Add the [agent prompt](#agent-prompt) to your `CLAUDE.md` to teach agents when to use each tool. See [mcp-server/README.md](mcp-server/README.md) for setup details.
 
 ## Supported Commands
 
@@ -241,9 +283,10 @@ Recipe pipeline (always in this order):
 2. `remove_lines` — drop lines matching any regex
 3. `keep_lines` — keep only lines matching at least one regex
 4. `replace` — regex substitution within each line
-5. `remove_blank_lines` — collapse consecutive blank lines
-6. `max_lines` — truncate (head/tail/both via `lines_from`)
-7. `on_empty` — fallback message if result is empty
+5. `multiline_replace` — regex substitution on full text (spans newlines, auto `(?s)`)
+6. `remove_blank_lines` — collapse consecutive blank lines
+7. `max_lines` — truncate (head/tail/both via `lines_from`)
+8. `on_empty` — fallback message if result is empty
 
 Project-scoped recipes use `match_project`:
 ```toml
@@ -294,7 +337,17 @@ tpf analyze --dry-run "cargo test" --project my-api
 
 In interactive mode (`--ai` without `--save`), Claude launches as a chat session with your command data pre-loaded. You can iterate on the recipe, and Claude saves it via `tpf recipe-install` when you're satisfied.
 
-## Analytics Dashboard
+## Analytics
+
+### Quick views
+
+```sh
+tpf summary                     # compact: all time + last 24h + last hour
+tpf top                         # top 10 commands by token spend
+tpf top --limit 20              # top 20
+```
+
+### Full dashboard
 
 ```sh
 tpf gain                        # summary + top patterns + by-tool + by-project
@@ -411,13 +464,27 @@ TPF_DB_PATH=/tmp/test.db tpf git status
 Copy this block into your project's `CLAUDE.md`, `AGENTS.md`, or equivalent. Remove the MCP section if you haven't set up the MCP server.
 
 ````markdown
-## tpf
+## tpf — Token Proxy Filter
 
-tpf is installed as a CLI proxy and MCP server that compresses command output and file reads before they enter your context window.
+tpf is installed as a CLI proxy and MCP server that compresses command output and file reads before they enter your context window. 40-90% token savings.
 
-**Reading files:** Use `tpf_read` (MCP tool) instead of `Read` for any file you are NOT planning to edit. Same parameters: file_path, offset, limit. Use `Read` only when you will immediately `Edit` that file — `Edit` needs exact original content.
+### Reading files (MCP tools)
 
-**Running commands:** Prefix with `tpf`: `tpf git status`, `tpf cargo test`, `tpf ls -la`.
+Three tools, pick based on intent:
+
+| Tool | Use when | Saves |
+|------|----------|-------|
+| `tpf_context` | Exploring code you WON'T edit — strips comments, docstrings, types | 40-70% |
+| `tpf_skeleton` | Understanding API surface — shows only signatures, no bodies | 70-90% |
+| `Read` (built-in) | You WILL edit the file — Edit needs exact original content | 0% |
+
+**Decision rule:** Will you Edit this file? → `Read`. Need implementation details? → `tpf_context`. Just need to know what functions/classes exist? → `tpf_skeleton`.
+
+`tpf_search` is available for exploratory grep searches with compressed results.
+
+### Running commands (CLI)
+
+Prefix with `tpf`: `tpf git status`, `tpf cargo test`, `tpf ls -la`.
 Never prefix: cd, echo, cat, head, tail, mkdir, rm, mv, cp, chmod, pwd, export, source, touch, which, true, false.
 
 **Pipes:** `TPF_PIPE='head -20' tpf git log --oneline`. Recipe filtering is skipped — the pipe already shapes output.
@@ -426,7 +493,15 @@ Never prefix: cd, echo, cat, head, tail, mkdir, rm, mv, cp, chmod, pwd, export, 
 
 **Don't prefix:** redirections (>, <), || , &, $(), backticks.
 
-**Truncated output:** tpf may truncate. Failed commands save full output to a tee file — path shown in the error hint.
+### Quick analytics
+
+`tpf summary` — compact savings overview (all time + last 24h + last hour).
+`tpf top` — top 10 commands by token spend.
+`tpf gain` — full analytics dashboard.
+
+### Truncated output
+
+tpf may truncate. Failed commands save full output to a tee file — path shown in the error hint.
 ````
 
 ## Architecture
@@ -438,7 +513,7 @@ src/
   registry.rs   RegexSet command classification + stub filters + rewrite logic
   rewrite.rs    tpf rewrite entry point (hook adapter protocol)
   tracking.rs   SQLite: record, query, aggregate, pipeline patterns
-  recipes.rs    TOML recipe engine: load, match, 7-step filter pipeline
+  recipes.rs    TOML recipe engine: load, match, 8-step filter pipeline (incl. multiline_replace)
   gain.rs       Analytics dashboard (terminal tables + JSON export)
   analyze.rs    Opportunity detection + AI recipe generation via Claude
   learn.rs      Raw I/O capture to files for analysis

@@ -1,8 +1,9 @@
 //! TOML recipe engine — user-defined filters loaded from `~/.config/tpf/recipes/*.toml`.
 //!
-//! Recipes are matched by command regex and optional project scope. The 7-step filter
+//! Recipes are matched by command regex and optional project scope. The 8-step filter
 //! pipeline runs in order: strip_ansi → remove_lines → keep_lines → replace →
-//! remove_blank_lines → max_lines → on_empty. On any error, raw output is returned unchanged.
+//! multiline_replace → remove_blank_lines → max_lines → on_empty.
+//! On any error, raw output is returned unchanged.
 
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -50,6 +51,8 @@ struct RawFilter {
     #[serde(default)]
     replace: Vec<RawSubstitution>,
     #[serde(default)]
+    multiline_replace: Vec<RawSubstitution>,
+    #[serde(default)]
     remove_blank_lines: bool,
     max_lines: Option<usize>,
     /// Which end to keep: "head" (default), "tail", or "both".
@@ -96,6 +99,7 @@ pub struct Recipe {
     remove_line_res: Vec<Regex>,
     keep_line_res: Vec<Regex>,
     substitutions: Vec<Substitution>,
+    multiline_substitutions: Vec<Substitution>,
     remove_blank_lines: bool,
     max_lines: Option<usize>,
     lines_from: LinesFrom,
@@ -169,6 +173,19 @@ pub fn install_from_stdin(project: Option<String>, filename: Option<String>) -> 
         for sub in &raw.filter.replace {
             Regex::new(&sub.pattern)
                 .with_context(|| format!("Bad replace regex in '{}': {}", raw.name, sub.pattern))?;
+        }
+        for sub in &raw.filter.multiline_replace {
+            let pattern_str = if sub.pattern.starts_with("(?s)") {
+                sub.pattern.clone()
+            } else {
+                format!("(?s){}", sub.pattern)
+            };
+            Regex::new(&pattern_str).with_context(|| {
+                format!(
+                    "Bad multiline_replace regex in '{}': {}",
+                    raw.name, sub.pattern
+                )
+            })?;
         }
         recipe_names.push(raw.name.clone());
     }
@@ -372,6 +389,33 @@ impl RecipeBook {
                     continue;
                 }
 
+                let mut multiline_substitutions = Vec::new();
+                for raw_sub in &raw.filter.multiline_replace {
+                    // Auto-prepend (?s) so . matches \n across lines
+                    let pattern_str = if raw_sub.pattern.starts_with("(?s)") {
+                        raw_sub.pattern.clone()
+                    } else {
+                        format!("(?s){}", raw_sub.pattern)
+                    };
+                    match Regex::new(&pattern_str) {
+                        Ok(re) => multiline_substitutions.push(Substitution {
+                            pattern: re,
+                            replacement: raw_sub.replacement.clone(),
+                        }),
+                        Err(e) => {
+                            book.warnings.push(format!(
+                                "recipe '{}': bad multiline_replace regex '{}': {}",
+                                raw.name, raw_sub.pattern, e
+                            ));
+                            skip = true;
+                            break;
+                        }
+                    }
+                }
+                if skip {
+                    continue;
+                }
+
                 let is_project_scoped = raw.match_project.is_some();
                 let recipe = Recipe {
                     name: raw.name,
@@ -383,6 +427,7 @@ impl RecipeBook {
                     remove_line_res,
                     keep_line_res,
                     substitutions,
+                    multiline_substitutions,
                     remove_blank_lines: raw.filter.remove_blank_lines,
                     max_lines: raw.filter.max_lines,
                     lines_from: LinesFrom::parse(raw.filter.lines_from.as_deref()),
@@ -538,7 +583,17 @@ impl Recipe {
             text = lines.join("\n");
         }
 
-        // 5. remove_blank_lines — collapse consecutive blank lines
+        // 5. multiline_replace — regex substitution on the full text (spans \n)
+        if !self.multiline_substitutions.is_empty() {
+            for sub in &self.multiline_substitutions {
+                text = sub
+                    .pattern
+                    .replace_all(&text, sub.replacement.as_str())
+                    .into_owned();
+            }
+        }
+
+        // 6. remove_blank_lines — collapse consecutive blank lines
         if self.remove_blank_lines {
             let lines: Vec<&str> = text.lines().collect();
             let mut result = Vec::new();
@@ -557,7 +612,7 @@ impl Recipe {
             text = result.join("\n");
         }
 
-        // 6. max_lines + lines_from — truncate with count note
+        // 7. max_lines + lines_from — truncate with count note
         if let Some(max) = self.max_lines {
             let lines: Vec<&str> = text.lines().collect();
             let total = lines.len();
@@ -613,7 +668,7 @@ impl Recipe {
             }
         }
 
-        // 7. on_empty — if result is empty, use this message
+        // 8. on_empty — if result is empty, use this message
         if text.trim().is_empty() {
             let total_lines = output.lines().count();
             text = self.on_empty.clone().unwrap_or_else(|| {
@@ -674,6 +729,7 @@ mod tests {
                 .map(|p| Regex::new(p).expect("valid test regex"))
                 .collect(),
             substitutions: Vec::new(),
+            multiline_substitutions: Vec::new(),
             remove_blank_lines: remove_blanks,
             max_lines: max,
             lines_from: LinesFrom::Head,
@@ -1225,6 +1281,121 @@ max_lines = 50
 "#;
         let recipe_file: RecipeFile = toml::from_str(content).expect("parse TOML");
         assert_eq!(recipe_file.recipes[0].filter.lines_from, None);
+    }
+
+    fn make_recipe_with_multiline_replace(name: &str, replace: &[(&str, &str)]) -> Recipe {
+        let mut r = make_recipe(name, ".", None, false, &[], &[], false, None);
+        r.multiline_substitutions = replace
+            .iter()
+            .map(|(p, rep)| Substitution {
+                pattern: Regex::new(&format!("(?s){}", p)).expect("valid test regex"),
+                replacement: rep.to_string(),
+            })
+            .collect();
+        r
+    }
+
+    #[test]
+    fn test_multiline_replace_block_comment() {
+        let recipe = make_recipe_with_multiline_replace("test", &[(r"/\*.*?\*/", "")]);
+        let input = "code before\n/**\n * JSDoc comment\n * @param x number\n */\ncode after";
+        let result = recipe.apply(input);
+        assert!(result.contains("code before"));
+        assert!(result.contains("code after"));
+        assert!(!result.contains("JSDoc"));
+        assert!(!result.contains("@param"));
+    }
+
+    #[test]
+    fn test_multiline_replace_svg() {
+        let recipe = make_recipe_with_multiline_replace(
+            "test",
+            &[(r"<svg[^>]*>.*?</svg>", "<svg><OMITTED/></svg>")],
+        );
+        let input = "const icon = (\n<svg viewBox=\"0 0 24 24\">\n<path d=\"M12 2C6.48\"/>\n<circle cx=\"12\" cy=\"12\" r=\"10\"/>\n</svg>\n);";
+        let result = recipe.apply(input);
+        assert!(result.contains("<svg><OMITTED/></svg>"));
+        assert!(!result.contains("path"));
+        assert!(!result.contains("circle"));
+    }
+
+    #[test]
+    fn test_multiline_replace_python_docstring() {
+        let recipe = make_recipe_with_multiline_replace(
+            "test",
+            &[(r#""{3}.*?"{3}"#, ""), (r"'{3}.*?'{3}", "")],
+        );
+        let input = "def hello():\n    \"\"\"This is a\n    multiline docstring\n    with details.\"\"\"\n    return 42";
+        let result = recipe.apply(input);
+        assert!(result.contains("def hello():"));
+        assert!(result.contains("return 42"));
+        assert!(!result.contains("multiline docstring"));
+    }
+
+    #[test]
+    fn test_multiline_replace_ts_interface() {
+        let recipe = make_recipe_with_multiline_replace(
+            "test",
+            &[(r"(interface\s+\w+[^{]*)\{.*?\}", "$1{<TYPES>}")],
+        );
+        let input =
+            "interface User {\n  name: string;\n  age: number;\n  email: string;\n}\n\nconst x = 1;";
+        let result = recipe.apply(input);
+        assert!(result.contains("interface User {<TYPES>}"));
+        assert!(result.contains("const x = 1"));
+        assert!(!result.contains("name: string"));
+    }
+
+    #[test]
+    fn test_multiline_replace_composes_with_per_line() {
+        // Per-line replace runs first, then multiline
+        let mut recipe = make_recipe_with_multiline_replace("test", &[(r"/\*.*?\*/", "")]);
+        recipe.substitutions = vec![Substitution {
+            pattern: Regex::new(r"^\s*//[^/].*$").expect("valid"),
+            replacement: String::new(),
+        }];
+        let input = "// single comment\ncode\n/* block\ncomment */\nmore code";
+        let result = recipe.apply(input);
+        assert!(!result.contains("single comment"));
+        assert!(!result.contains("block"));
+        assert!(result.contains("code"));
+        assert!(result.contains("more code"));
+    }
+
+    #[test]
+    fn test_multiline_replace_no_match_passthrough() {
+        let recipe = make_recipe_with_multiline_replace("test", &[(r"<svg>.*?</svg>", "")]);
+        let input = "no svg here\njust code";
+        let result = recipe.apply(input);
+        assert_eq!(result, input);
+    }
+
+    #[test]
+    fn test_multiline_replace_toml_parse() {
+        let content = r#"
+schema_version = 1
+
+[[recipes]]
+name = "code-compress"
+match_command = "^read-code"
+
+[recipes.filter]
+strip_ansi = true
+multiline_replace = [
+  { pattern = "/\\*\\*.*?\\*/", replacement = "" },
+  { pattern = "<svg[^>]*>.*?</svg>", replacement = "<svg><OMITTED/></svg>" },
+]
+"#;
+        let recipe_file: RecipeFile = toml::from_str(content).expect("parse TOML");
+        assert_eq!(recipe_file.recipes[0].filter.multiline_replace.len(), 2);
+        assert_eq!(
+            recipe_file.recipes[0].filter.multiline_replace[0].replacement,
+            ""
+        );
+        assert_eq!(
+            recipe_file.recipes[0].filter.multiline_replace[1].replacement,
+            "<svg><OMITTED/></svg>"
+        );
     }
 
     #[test]

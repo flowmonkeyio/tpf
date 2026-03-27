@@ -60,15 +60,16 @@ Passthrough: output returned unchanged, still tracked for analytics.
 
 ### Recipe Pipeline (recipes.rs::try_apply)
 
-Seven steps, always this order:
+Eight steps, always this order:
 ```
 1. strip_ansi         — remove ANSI escape codes
 2. remove_lines       — drop lines matching any regex
 3. keep_lines         — keep only lines matching at least one regex
 4. replace            — regex substitution within each line
-5. remove_blank_lines — collapse consecutive blank lines
-6. max_lines          — truncate (head/tail/both via lines_from)
-7. on_empty           — fallback message if result is empty
+5. multiline_replace  — regex substitution on full text (spans \n)
+6. remove_blank_lines — collapse consecutive blank lines
+7. max_lines          — truncate (head/tail/both via lines_from)
+8. on_empty           — fallback message if result is empty
 ```
 
 On any error in the pipeline, recipe.apply() returns raw output unchanged (fallback safety).
@@ -166,6 +167,54 @@ Codex runs in a sandboxed environment (workspace-write mode). `tpf init --tool c
 2. Adds `[sandbox_workspace_write] writable_roots` to `~/.codex/config.toml` pointing to `~/.local/share/tpf`
 
 Uses marker comments (`# [tpf:sandbox-start]` / `# [tpf:sandbox-end]`) for clean removal during uninstall. If the section already exists (user-configured), prints a manual instruction instead of risking TOML corruption.
+
+---
+
+## MCP Server (mcp-server/index.js)
+
+### Three Tools
+
+| Tool | Purpose | Savings |
+|------|---------|---------|
+| `tpf_context` | Compressed file read — strips comments, docstrings, types, whitespace | 40-70% |
+| `tpf_skeleton` | Skeletonized read — signatures only, bodies replaced with placeholders | 70-90% |
+| `tpf_search` | Compressed grep — runs rg, filters results through recipes | 30-60% |
+
+All three are **CONTEXT-ONLY** — never used for files the LLM will edit. The built-in `Read` tool is used when `Edit` is expected (Edit needs exact original content to do search/replace).
+
+### Tool descriptions are mini system prompts
+
+The `description` field on each MCP tool governs when the LLM picks it. Three critical elements:
+1. **Hard boundary** ("CONTEXT-ONLY") — tells the LLM exactly when NOT to use it
+2. **Consequence warning** ("comments are permanently removed") — prevents the LLM from assuming it can restore content
+3. **Escape hatch** ("use the built-in Read tool") — gives a clear alternative
+
+### Extension-based routing
+
+`cmdForFile(filePath)` maps extensions → recipe commands:
+- `.js/.ts/.tsx/.jsx` → `read-code-js` → recipe `code-js` (strips JSDoc, console.log, Tailwind, SVGs, TS interfaces)
+- `.py` → `read-code-py` → recipe `code-py` (strips `#` comments, docstrings, type hints, print/logger)
+- `.rs` → `read-code-rs` → recipe `code-rs` (strips `///`, `//`, `/* */`, long asserts)
+- `.md/.json/.yaml/.toml` → `read-doc` → recipe `doc-compress` (strips markdown formatting, whitespace)
+- Other code → `read-code` → recipe `code-generic` (strips `//`, `#` comments, block comments)
+
+### Skeletonization
+
+`tpf_skeleton` uses AST-level tools (not regex) to strip function bodies:
+- **JS/TS**: esbuild to strip types, then brace-depth counting to collapse function bodies → `{ /* ... */ }`
+- **Python**: `python3 -c` with `ast` module to identify function body ranges → replace with `pass  # ...`
+- **Other**: Regex-based brace counting (less accurate, but works for C-family)
+
+### Rehydration Safety
+
+The "Lost Comment Problem": if tpf strips comments from a file and the LLM edits that file, comments are lost.
+
+**Solution (already implemented):**
+- `tpf_context`/`tpf_skeleton` are for CONTEXT files only (files the LLM reads but won't edit)
+- TARGET files (files the LLM will edit) use the built-in `Read` tool (uncompressed)
+- Claude Code's `Edit` tool works as search/replace on the ORIGINAL file on disk — never overwrites full files from LLM output
+
+This is enforced via the tool descriptions — the LLM reads the description and picks the right tool.
 
 ---
 

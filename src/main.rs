@@ -129,6 +129,24 @@ enum Commands {
         #[arg(long, help = "LLM tool for tracking (e.g. phalanx, claude)")]
         tool: Option<String>,
     },
+    /// Quick token savings summary (overall + last hour + last 24h)
+    Summary {
+        #[arg(long, help = "Filter by LLM tool (claude/gemini/codex)")]
+        tool: Option<String>,
+        #[arg(long, help = "Filter by project", num_args = 0..=1, default_missing_value = ".")]
+        project: Option<String>,
+        #[arg(long, help = "Live refresh (seconds, default 10)", num_args = 0..=1, default_missing_value = "10")]
+        watch: Option<u64>,
+    },
+    /// Top commands by token spend
+    Top {
+        #[arg(long, default_value = "10", help = "Number of entries to show")]
+        limit: usize,
+        #[arg(long, help = "Filter by LLM tool")]
+        tool: Option<String>,
+        #[arg(long, help = "Filter by project", num_args = 0..=1, default_missing_value = ".")]
+        project: Option<String>,
+    },
     /// Run a shell pipeline with TPF filtering and tracking
     Exec {
         #[arg(trailing_var_arg = true, required = true)]
@@ -197,6 +215,16 @@ fn main() {
             filter::recipes::install_from_stdin(project, filename)
         }
         Some(Commands::Filter { cmd, tool }) => filter_stdin(cmd, tool, cli.verbose),
+        Some(Commands::Summary {
+            tool,
+            project,
+            watch,
+        }) => run_summary(tool, project, watch),
+        Some(Commands::Top {
+            limit,
+            tool,
+            project,
+        }) => run_top(limit, tool, project),
         Some(Commands::Init { tool }) => cli::setup::init(tool),
         Some(Commands::Uninstall { tool }) => cli::setup::uninstall(tool),
         Some(Commands::Exec { args }) => execute_shell_pipeline(args, cli.verbose),
@@ -325,6 +353,192 @@ fn filter_stdin(cmd: Option<String>, tool: Option<String>, verbose: bool) -> Res
                 &filter_type,
             );
         }
+    }
+
+    Ok(())
+}
+
+fn run_summary(tool: Option<String>, project: Option<String>, watch: Option<u64>) -> Result<()> {
+    let project = project.map(|p| {
+        if p == "." {
+            utils::resolve_project_root()
+        } else {
+            p
+        }
+    });
+
+    let filter = tracking::QueryFilter::new()
+        .with_tool(tool)
+        .with_project(project);
+
+    if let Some(interval) = watch {
+        let secs = if interval == 0 { 10 } else { interval };
+        loop {
+            print!("\x1B[2J\x1B[H");
+            print_summary(&filter)?;
+            eprintln!(
+                "\n  refreshing every {}s — Ctrl+C to stop  ({})",
+                secs,
+                chrono::Local::now().format("%H:%M:%S")
+            );
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+        }
+    } else {
+        print_summary(&filter)
+    }
+}
+
+fn print_summary(filter: &tracking::QueryFilter) -> Result<()> {
+    use colored::Colorize;
+
+    let config = config::Config::load().unwrap_or_default();
+    let db_path = config.resolve_db_path();
+    let tracker = tracking::Tracker::new(&db_path)?;
+
+    // Overall
+    let summary = tracker.get_summary(filter)?;
+
+    // Last hour
+    let hour_ago = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    let (h_count, h_input, h_saved, h_pct) = tracker.get_summary_since(&hour_ago, filter)?;
+
+    // Last 24h
+    let day_ago = (chrono::Utc::now() - chrono::Duration::hours(24)).to_rfc3339();
+    let (d_count, d_input, d_saved, d_pct) = tracker.get_summary_since(&day_ago, filter)?;
+
+    fn fmt_tokens(n: usize) -> String {
+        if n >= 1_000_000 {
+            format!("{:.1}M", n as f64 / 1_000_000.0)
+        } else if n >= 1_000 {
+            format!("{:.1}K", n as f64 / 1_000.0)
+        } else {
+            format!("{}", n)
+        }
+    }
+
+    fn color_pct(pct: f64) -> colored::ColoredString {
+        use colored::Colorize;
+        let s = format!("{:.1}%", pct);
+        if pct >= 70.0 {
+            s.green()
+        } else if pct >= 40.0 {
+            s.yellow()
+        } else {
+            s.red()
+        }
+    }
+
+    println!("{}", "tpf savings".bold());
+    println!();
+    println!(
+        "  {:10}  {:>8}  {:>8}  {:>8}  {:>8}",
+        "period", "cmds", "input", "saved", "savings"
+    );
+    println!(
+        "  {:10}  {:>8}  {:>8}  {:>8}  {:>8}",
+        "----------", "--------", "--------", "--------", "--------"
+    );
+    println!(
+        "  {:10}  {:>8}  {:>8}  {:>8}  {:>8}",
+        "all time",
+        summary.total_commands,
+        fmt_tokens(summary.total_input_tokens),
+        fmt_tokens(summary.total_saved_tokens),
+        color_pct(summary.overall_savings_pct)
+    );
+    println!(
+        "  {:10}  {:>8}  {:>8}  {:>8}  {:>8}",
+        "last 24h",
+        d_count,
+        fmt_tokens(d_input),
+        fmt_tokens(d_saved),
+        color_pct(d_pct)
+    );
+    println!(
+        "  {:10}  {:>8}  {:>8}  {:>8}  {:>8}",
+        "last hour",
+        h_count,
+        fmt_tokens(h_input),
+        fmt_tokens(h_saved),
+        color_pct(h_pct)
+    );
+
+    Ok(())
+}
+
+fn run_top(limit: usize, tool: Option<String>, project: Option<String>) -> Result<()> {
+    use colored::Colorize;
+
+    let config = config::Config::load().unwrap_or_default();
+    let db_path = config.resolve_db_path();
+    let tracker = tracking::Tracker::new(&db_path)?;
+
+    let project = project.map(|p| {
+        if p == "." {
+            utils::resolve_project_root()
+        } else {
+            p
+        }
+    });
+
+    let filter = tracking::QueryFilter::new()
+        .with_tool(tool)
+        .with_project(project);
+
+    let top = tracker.get_top_by_spend(limit, &filter)?;
+
+    fn fmt_tokens(n: usize) -> String {
+        if n >= 1_000_000 {
+            format!("{:.1}M", n as f64 / 1_000_000.0)
+        } else if n >= 1_000 {
+            format!("{:.1}K", n as f64 / 1_000.0)
+        } else {
+            format!("{}", n)
+        }
+    }
+
+    fn color_pct(pct: f64) -> colored::ColoredString {
+        use colored::Colorize;
+        let s = format!("{:.1}%", pct);
+        if pct >= 70.0 {
+            s.green()
+        } else if pct >= 40.0 {
+            s.yellow()
+        } else {
+            s.red()
+        }
+    }
+
+    println!("{}", "tpf top \u{2014} commands by token spend".bold());
+    println!();
+    println!(
+        "  {:4}  {:20}  {:>8}  {:>10}  {:>10}  {:>8}",
+        "#", "command", "runs", "input", "saved", "savings"
+    );
+    println!(
+        "  {:4}  {:20}  {:>8}  {:>10}  {:>10}  {:>8}",
+        "----", "--------------------", "--------", "----------", "----------", "--------"
+    );
+
+    for (i, cmd) in top.iter().enumerate() {
+        let name = if cmd.command.len() > 20 {
+            format!("{}...", &cmd.command[..17])
+        } else {
+            cmd.command.clone()
+        };
+        println!(
+            "  {:4}  {:20}  {:>8}  {:>10}  {:>10}  {:>8}",
+            i + 1,
+            name,
+            cmd.count,
+            fmt_tokens(cmd.total_input_tokens),
+            fmt_tokens(cmd.saved_tokens),
+            color_pct(cmd.avg_savings_pct)
+        );
+    }
+
+    if top.is_empty() {
+        println!("  (no data yet \u{2014} run some commands through tpf first)");
     }
 
     Ok(())

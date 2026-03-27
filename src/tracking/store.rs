@@ -991,6 +991,80 @@ impl Tracker {
         Ok(records)
     }
 
+    /// Summary for a specific time window: (count, input_tokens, saved_tokens, savings_pct)
+    pub fn get_summary_since(
+        &self,
+        since: &str,
+        filter: &QueryFilter,
+    ) -> Result<(usize, usize, usize, f64)> {
+        let (base_where, mut param_vals) = filter.build_where();
+        param_vals.push(since.to_string());
+        let ts_idx = param_vals.len();
+
+        let where_clause = if base_where.is_empty() {
+            format!(" WHERE timestamp >= ?{}", ts_idx)
+        } else {
+            format!("{} AND timestamp >= ?{}", base_where, ts_idx)
+        };
+
+        let query = format!(
+            "SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(saved_tokens),0) FROM commands{}",
+            where_clause
+        );
+        let sql_params = QueryFilter::to_sql_params(&param_vals);
+
+        let (count, input, saved) = self.conn.query_row(&query, sql_params.as_slice(), |row| {
+            Ok((
+                row.get::<_, i64>(0)? as usize,
+                row.get::<_, i64>(1)? as usize,
+                row.get::<_, i64>(2)? as usize,
+            ))
+        })?;
+
+        let pct = if input > 0 {
+            (saved as f64 / input as f64) * 100.0
+        } else {
+            0.0
+        };
+        Ok((count, input, saved, pct))
+    }
+
+    /// Top N commands by total token spend (input_tokens), with savings info
+    pub fn get_top_by_spend(
+        &self,
+        limit: usize,
+        filter: &QueryFilter,
+    ) -> Result<Vec<CommandSavings>> {
+        let (where_clause, param_vals) = filter.build_where();
+        let mut sql_params = QueryFilter::to_sql_params(&param_vals);
+        let limit_val = limit as i64;
+        sql_params.push(&limit_val);
+
+        let query = format!(
+            "SELECT base_cmd, COUNT(*), SUM(input_tokens), SUM(saved_tokens), \
+             CASE WHEN SUM(input_tokens) > 0 THEN SUM(saved_tokens) * 100.0 / SUM(input_tokens) ELSE 0.0 END \
+             FROM commands{} \
+             GROUP BY base_cmd ORDER BY SUM(input_tokens) DESC LIMIT ?{}",
+            where_clause,
+            sql_params.len()
+        );
+
+        let mut stmt = self.conn.prepare(&query)?;
+        let records = stmt
+            .query_map(sql_params.as_slice(), |row| {
+                Ok(CommandSavings {
+                    command: row.get(0)?,
+                    count: row.get::<_, i64>(1)? as usize,
+                    total_input_tokens: row.get::<_, i64>(2)? as usize,
+                    saved_tokens: row.get::<_, i64>(3)? as usize,
+                    avg_savings_pct: row.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(records)
+    }
+
     pub fn get_cumulative(&self, filter: &QueryFilter) -> Result<Vec<CumulativeEntry>> {
         let (where_clause, param_vals) = filter.build_where();
         let query = format!(
