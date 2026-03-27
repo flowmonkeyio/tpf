@@ -2,6 +2,17 @@
 
 How to install tpf's CLI hook and MCP server for any project using Claude Code.
 
+## Current paths (this machine)
+
+| Component | Path |
+|-----------|------|
+| tpf binary | `/Users/adilevinshtein/.cargo/bin/tpf` |
+| tpf source | `/Users/adilevinshtein/Documents/dev/tpf` |
+| MCP server | `/Users/adilevinshtein/Documents/dev/tpf/mcp-server/index.js` |
+| Recipes | `~/.config/tpf/recipes/` |
+| Tracking DB | `~/.local/share/tpf/tracking.db` |
+| Hook script | `~/.claude/hooks/tpf-rewrite.sh` |
+
 ## Prerequisites
 
 ```sh
@@ -58,22 +69,20 @@ The MCP server provides three tools that agents must explicitly choose to use. R
   "mcpServers": {
     "tpf": {
       "command": "node",
-      "args": ["/absolute/path/to/tpf/mcp-server/index.js"],
+      "args": ["/Users/adilevinshtein/Documents/dev/tpf/mcp-server/index.js"],
       "env": {
-        "TPF_PATH": "/absolute/path/to/tpf/binary"
+        "TPF_PATH": "/Users/adilevinshtein/.cargo/bin/tpf"
       }
     }
   }
 }
 ```
 
-Replace paths with your actual locations. Find them with:
+`TPF_PATH` is optional — the server auto-detects via `which tpf` or `~/.cargo/bin/tpf`. For other machines, find paths with:
 ```sh
 echo "tpf binary: $(which tpf)"
 echo "mcp server: $(find ~ -path '*/tpf/mcp-server/index.js' 2>/dev/null | head -1)"
 ```
-
-`TPF_PATH` is optional — the server auto-detects via `which tpf` or `~/.cargo/bin/tpf`.
 
 **Step 2:** Restart your IDE (VSCode, Cursor, etc.) to load the MCP server.
 
