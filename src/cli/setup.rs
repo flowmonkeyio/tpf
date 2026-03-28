@@ -535,7 +535,11 @@ fn setup_codex() -> Result<String> {
         if content.contains("TPF Token Proxy Filter") {
             result.push_str(&format!("  Already installed in {}", agents_path.display()));
         } else {
-            let new_content = format!("{}\n\n{}\n", content.trim_end(), &tool_instructions("codex"));
+            let new_content = format!(
+                "{}\n\n{}\n",
+                content.trim_end(),
+                &tool_instructions("codex")
+            );
             fs::write(&agents_path, new_content)
                 .with_context(|| format!("Failed to write: {}", agents_path.display()))?;
             result.push_str(&format!(
