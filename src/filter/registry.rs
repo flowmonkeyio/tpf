@@ -1,12 +1,13 @@
 //! Command classification, stub filters, and the rewrite engine.
 //!
-//! Three-tier classification: Supported (stub filter), Unsupported (passthrough), Ignored (never rewritten).
+//! Four-tier classification: recipe > stub > generic fallback > passthrough.
 //! Rewrite handles chains (`&&`, `;`), pipelines (`|` via `TPF_PIPE`), env prefixes, and sudo.
 
 use lazy_static::lazy_static;
 use regex::{Regex, RegexSet};
 
 use super::context::FilterContext;
+use super::generic;
 use super::recipes::RecipeBook;
 use crate::utils::strip_ansi;
 
@@ -72,7 +73,7 @@ pub fn apply_filter(category: &str, _cmd: &str, output: &str) -> String {
     }
 }
 
-/// The brain's unified filter decision: recipe > stub > passthrough.
+/// The brain's unified filter decision: recipe > stub > generic fallback > passthrough.
 /// Returns (filtered_output, filter_type_string).
 pub fn filter_output(
     context: &FilterContext,
@@ -98,7 +99,8 @@ pub fn filter_output(
         Classification::Supported { ref category } => {
             (apply_filter(category, stub_cmd, output), "stub".to_string())
         }
-        _ => (strip_ansi(output), "passthrough".to_string()),
+        _ => generic::filter_output(context, output)
+            .unwrap_or_else(|| (strip_ansi(output), "passthrough".to_string())),
     }
 }
 

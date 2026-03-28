@@ -86,7 +86,7 @@ A single `rg` across a large log file hits the 5MB output cap — 1.3M tokens du
 - **`rg` is the biggest win.** AI agents grep large log files and codebases constantly. Without filtering, a single `rg` across a 500K-line log dumps 5MB into context. tpf's recipe caps it to the relevant matches.
 - **`git diff` saves 92%.** Agents run diffs across many files — most of the output is unchanged context lines the LLM doesn't need.
 - **`go test` saves 72%.** Hundreds of `Compiling`/`Running` lines stripped to just pass/fail summaries.
-- **Commands without recipes still get tracked.** `sed`, `nl`, `awk` show 0% savings — they're passthrough today. Each is a recipe opportunity the AI analyzer can target.
+- **Commands without recipes still get tracked.** Unsupported commands now fall through a generic fallback layer first, but `sed`, `nl`, and other read-style commands stay conservative until a dedicated read path lands.
 
 ## Install
 
@@ -142,11 +142,12 @@ tpf <cmd> → execute → filter → track → output
 
 ### Filter Cascade
 
-Three levels, first match wins:
+Four levels, first match wins:
 
 1. **Recipe** (TOML filters) — user-defined, project-scoped or global
 2. **Stub filter** — built-in for common commands (git, cargo, ls, find, tree)
-3. **Passthrough** — output returned unchanged, still tracked
+3. **Generic fallback** — adaptive fallback for unsupported non-read output (errors, test summaries, sampled summaries)
+4. **Passthrough** — output returned unchanged when tpf should not compress it
 
 ### Pipeline Support
 
@@ -163,7 +164,7 @@ TPF_PIPE='grep -E "PASS|FAIL"' tpf cargo test
 
 The first command gets exact argv via `Command::new()` (no `sh -c`). The pipe part runs separately. This avoids the quoting pain that would come from wrapping everything in `sh -c '...'`.
 
-When piped, recipe filtering is skipped — the agent already shaped the output with the pipe.
+When piped, recipe filtering is skipped — the agent already shaped the output with the pipe. tpf only applies a conservative cleanup pass there, such as ANSI stripping and verbose path compaction.
 
 ### Stdin Filtering
 
@@ -253,9 +254,9 @@ match_command = "^jest|node_modules/.bin/jest"
 match_project = "my-frontend"
 ```
 
-### Passthrough
+### Generic Fallbacks And Passthrough
 
-Any command not matched by a recipe or built-in filter runs as passthrough — tpf executes it, tracks the tokens, but doesn't modify output. You still get analytics.
+Any command not matched by a recipe or built-in stub now gets one safe generic fallback pass first. TPF can strip ANSI noise, compact long paths, summarize large generic output, and extract test or error lines when the content kind allows it. Read-style output still stays conservative. If the fallback would not shrink the payload, tpf falls back to passthrough and still tracks the tokens for analytics.
 
 ### Never Rewritten
 
@@ -377,7 +378,7 @@ For commands where `TPF_PIPE` doesn't apply (e.g., sudo + pipe), or when you nee
 tpf exec 'sudo git log | head'
 ```
 
-`tpf exec` runs the entire string through `sh -c` and captures the final output. Recipe filtering is skipped for piped/exec commands since the pipeline already shapes the output.
+`tpf exec` runs the entire string through `sh -c` and captures the final output. Recipe filtering is skipped for piped/exec commands since the pipeline already shapes the output, but tpf still applies the same conservative pipe-safe cleanup it uses for `TPF_PIPE`.
 
 ## Configuration
 

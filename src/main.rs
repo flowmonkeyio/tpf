@@ -283,8 +283,7 @@ fn handle_learn(action: Option<String>) -> Result<()> {
 }
 
 /// Filter arbitrary text from stdin through the recipe pipeline.
-/// Same filter cascade as command output: recipe > stub > passthrough.
-/// No hardcoded compression — if you want dedup/blank-collapse, use a recipe.
+/// Same filter cascade as command output: recipe > stub > generic fallback > passthrough.
 fn filter_stdin(
     source_cmd: Option<String>,
     legacy_cmd: Option<String>,
@@ -319,7 +318,7 @@ fn filter_stdin(
         tool.clone(),
     );
 
-    // Same cascade as process_output: recipe > stub > passthrough
+    // Same cascade as process_output: recipe > stub > generic fallback > passthrough
     let (filtered, filter_type) = filter::registry::filter_output(&context, &input, &recipe_book);
 
     // Output filtered text to stdout
@@ -448,10 +447,11 @@ fn process_output(
     recipe_book: &filter::recipes::RecipeBook,
     verbose: bool,
 ) -> Result<()> {
-    // When piped, skip recipe filtering — the agent explicitly piped to control
-    // output size (e.g. `| head -120`). Applying max_lines would truncate further.
+    // When piped, keep explicit pipe intent intact. We still allow a conservative
+    // cleanup pass that strips ANSI and compacts verbose paths, but we avoid recipes
+    // and truncation-oriented fallbacks.
     let (filtered, filter_type) = if result.context.piped {
-        (utils::strip_ansi(&result.raw), "piped".to_string())
+        filter::generic::filter_piped_output(&result.context, &result.raw)
     } else {
         filter::registry::filter_output(&result.context, &result.raw, recipe_book)
     };

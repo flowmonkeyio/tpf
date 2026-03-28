@@ -50,18 +50,23 @@ impl FilterContext {
 
     pub fn matching_commands(&self) -> Vec<&str> {
         let mut commands = Vec::new();
-        if !self.source_cmd.is_empty() {
-            commands.push(self.source_cmd.as_str());
-        }
-        if !self.normalized_cmd.is_empty() && self.normalized_cmd != self.source_cmd {
-            commands.push(self.normalized_cmd.as_str());
-        }
+        push_unique_command(&mut commands, self.source_cmd.as_str());
+        push_unique_command(
+            &mut commands,
+            crate::utils::extract_first_pipe_segment(&self.source_cmd),
+        );
+        push_unique_command(&mut commands, self.normalized_cmd.as_str());
+        push_unique_command(
+            &mut commands,
+            crate::utils::extract_first_pipe_segment(&self.normalized_cmd),
+        );
         commands
     }
 }
 
 pub fn normalize_source_command(cmd: &str) -> String {
     let trimmed = cmd.trim();
+    let trimmed = trimmed.strip_prefix("tpf exec ").unwrap_or(trimmed);
     if trimmed.is_empty() {
         return String::new();
     }
@@ -87,6 +92,13 @@ pub fn normalize_source_command(cmd: &str) -> String {
     } else {
         result.join(" ")
     }
+}
+
+fn push_unique_command<'a>(commands: &mut Vec<&'a str>, candidate: &'a str) {
+    if candidate.is_empty() || commands.contains(&candidate) {
+        return;
+    }
+    commands.push(candidate);
 }
 
 fn looks_like_env_assignment(token: &str) -> bool {
@@ -225,6 +237,29 @@ mod tests {
             vec![
                 "env PGPASSWORD=secret psql -c 'select 1'",
                 "psql -c 'select 1'"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_matching_commands_include_primary_pipe_segment() {
+        let ctx = FilterContext::from_parts(
+            "env RUST_LOG=info cargo test -- --nocapture | grep FAIL",
+            Some("prompt-compress"),
+            None,
+            1,
+            true,
+            false,
+            None,
+        );
+
+        assert_eq!(
+            ctx.matching_commands(),
+            vec![
+                "env RUST_LOG=info cargo test -- --nocapture | grep FAIL",
+                "env RUST_LOG=info cargo test -- --nocapture",
+                "cargo test -- --nocapture | grep FAIL",
+                "cargo test -- --nocapture"
             ]
         );
     }
