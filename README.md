@@ -187,10 +187,11 @@ tpf read README.md --offset 120 --limit 40 --numbered
 ```
 
 `tpf read` keeps exact line-slice semantics, tracks read metadata separately, and routes MCP reads through the same code path.
+When tpf compresses a read or recognizes a repeated slice in the same session, it appends a retrieval hint like `[detail: tpf detail art_...]`. Run `tpf detail <handle>` to recover the full stored slice.
 
 ## MCP Server (Claude Code)
 
-tpf includes an MCP server that provides a `tpf_read` tool — a drop-in replacement for Claude Code's built-in `Read` tool. The MCP wrapper now shells out to `tpf read`, so CLI reads and MCP reads share the same slicing, numbering, filtering, and tracking flow.
+tpf includes an MCP server that provides a `tpf_read` tool — a drop-in replacement for Claude Code's built-in `Read` tool. The MCP wrapper now shells out to `tpf read`, so CLI reads and MCP reads share the same slicing, numbering, filtering, and tracking flow. It also exposes `tpf_detail` so an agent can recover full stored content from a detail handle.
 
 ```sh
 cd mcp-server && npm install
@@ -209,7 +210,7 @@ Add to your project's `.mcp.json`:
 }
 ```
 
-Add the [agent prompt](#agent-prompt) to your `CLAUDE.md` to teach agents how to use both `tpf_read` and tpf command filtering. Savings depend on your `read` recipes — `tpf_read` now calls `tpf read`, which tags reads with dedicated metadata while preserving exact slice semantics. See [mcp-server/README.md](mcp-server/README.md) for setup and recipe details.
+Add the [agent prompt](#agent-prompt) to your `CLAUDE.md` to teach agents how to use both `tpf_read` and tpf command filtering. Savings depend on your `read` recipes — `tpf_read` now calls `tpf read`, which tags reads with dedicated metadata while preserving exact slice semantics, and `tpf_detail` can recover the full stored slice on demand. See [mcp-server/README.md](mcp-server/README.md) for setup and recipe details.
 
 ## Supported Commands
 
@@ -437,6 +438,7 @@ Copy this block into your project's `CLAUDE.md`, `AGENTS.md`, or equivalent. Rem
 tpf is installed as a CLI proxy and MCP server that compresses command output and file reads before they enter your context window.
 
 **Reading files:** Use `tpf read /path --offset N --limit M --numbered` for read-only CLI exploration, and use `tpf_read` (MCP tool) instead of `Read` when the MCP server is available. Use the built-in `Read` tool only when you will immediately `Edit` that file — `Edit` needs exact original content.
+If tpf returns a `[detail: tpf detail art_...]` hint, use `tpf detail <handle>` or `tpf_detail` (MCP) to recover the full stored slice.
 
 **Running commands:** Prefix with `tpf`: `tpf git status`, `tpf cargo test`, `tpf ls -la`.
 Never prefix: cd, echo, cat, head, tail, mkdir, rm, mv, cp, chmod, pwd, export, source, touch, which, true, false.
@@ -447,7 +449,7 @@ Never prefix: cd, echo, cat, head, tail, mkdir, rm, mv, cp, chmod, pwd, export, 
 
 **Don't prefix:** redirections (>, <), || , &, $(), backticks.
 
-**Truncated output:** tpf may truncate. Failed commands save full output to a tee file — path shown in the error hint.
+**Truncated output:** tpf may truncate. Failed commands save full output to a tee file and also emit a `tpf detail` handle in the error hint when artifact storage is available.
 ````
 
 ## Architecture

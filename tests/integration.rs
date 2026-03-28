@@ -12,6 +12,13 @@ fn tpf_bin() -> Command {
     cmd
 }
 
+fn extract_detail_handle(text: &str) -> Option<String> {
+    let marker = "[detail: tpf detail ";
+    let start = text.find(marker)? + marker.len();
+    let end = text[start..].find(']')?;
+    Some(text[start..start + end].to_string())
+}
+
 #[test]
 fn test_version() {
     let output = tpf_bin().arg("--version").output().expect("should run");
@@ -246,6 +253,206 @@ fn test_read_tracks_read_metadata_and_numbers_lines() {
     assert_eq!(row.4, 2);
     assert_eq!(row.5, "doc");
     assert!(!row.6.is_empty());
+}
+
+#[test]
+fn test_detail_reads_back_full_slice_from_handle() {
+    use tempfile::tempdir;
+
+    let tmp = tempdir().expect("should create tempdir");
+    let db_path = tmp.path().join("detail.db");
+    let artifact_dir = tmp.path().join("artifacts");
+    let file_path = tmp.path().join("doc.md");
+    let content = (1..=80)
+        .map(|idx| format!("line {} body body body", idx))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&file_path, format!("{}\n", content)).expect("should write file");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("TPF_DB_PATH", &db_path)
+        .env("TPF_ARTIFACT_DIR", &artifact_dir)
+        .env("TPF_SESSION_ID", "detail-session")
+        .args([
+            "read",
+            file_path.to_str().expect("utf8 path"),
+            "--offset",
+            "1",
+            "--limit",
+            "40",
+        ])
+        .output()
+        .expect("should run initial read");
+    assert!(output.status.success());
+
+    let output = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("TPF_DB_PATH", &db_path)
+        .env("TPF_ARTIFACT_DIR", &artifact_dir)
+        .env("TPF_SESSION_ID", "detail-session")
+        .args([
+            "read",
+            file_path.to_str().expect("utf8 path"),
+            "--offset",
+            "1",
+            "--limit",
+            "40",
+        ])
+        .output()
+        .expect("should run read");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let handle = extract_detail_handle(&stdout).unwrap_or_else(|| {
+        panic!("expected detail handle in output, got:\n{}", stdout);
+    });
+
+    let detail = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("TPF_ARTIFACT_DIR", &artifact_dir)
+        .args(["detail", &handle])
+        .output()
+        .expect("should run detail");
+
+    assert!(detail.status.success());
+    let detail_stdout = String::from_utf8_lossy(&detail.stdout);
+    assert!(detail_stdout.contains("line 1 body body body"));
+    assert!(detail_stdout.contains("line 40 body body body"));
+}
+
+#[test]
+fn test_detail_rejects_invalid_handle() {
+    use tempfile::tempdir;
+
+    let tmp = tempdir().expect("should create tempdir");
+    let output = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("TPF_ARTIFACT_DIR", tmp.path())
+        .args(["detail", "../escape"])
+        .output()
+        .expect("should run detail");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("invalid"));
+}
+
+#[test]
+fn test_detail_reports_truncated_artifact() {
+    use tempfile::tempdir;
+
+    let tmp = tempdir().expect("should create tempdir");
+    let artifact_dir = tmp.path().join("artifacts");
+    std::fs::create_dir_all(artifact_dir.join("meta")).expect("meta dir");
+    std::fs::create_dir_all(artifact_dir.join("content")).expect("content dir");
+    std::fs::write(artifact_dir.join("content/art_demo.txt"), "partial content").expect("content");
+    std::fs::write(
+        artifact_dir.join("meta/art_demo.json"),
+        r#"{
+  "handle": "art_demo",
+  "kind": "tee",
+  "created_at": "2026-03-28T00:00:00Z",
+  "source_cmd": "cargo test",
+  "filter_type": "tee",
+  "exit_code": 1,
+  "session_id": null,
+  "parent_handle": null,
+  "read_path": null,
+  "read_offset": null,
+  "read_limit": null,
+  "read_mode": null,
+  "content_hash": "abc123",
+  "original_bytes": 100,
+  "stored_bytes": 15,
+  "truncated": true,
+  "content_file": "art_demo.txt"
+}"#,
+    )
+    .expect("meta");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("TPF_ARTIFACT_DIR", &artifact_dir)
+        .args(["detail", "art_demo"])
+        .output()
+        .expect("should run detail");
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("partial content"));
+    assert!(stdout.contains("artifact truncated"));
+}
+
+#[test]
+fn test_repeated_read_in_same_session_returns_reference_then_diff() {
+    use tempfile::tempdir;
+
+    let tmp = tempdir().expect("should create tempdir");
+    let db_path = tmp.path().join("stateful.db");
+    let artifact_dir = tmp.path().join("artifacts");
+    let file_path = tmp.path().join("notes.md");
+    let content = (1..=80)
+        .map(|idx| format!("line {} value value value", idx))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&file_path, format!("{}\n", content)).expect("should write file");
+
+    let first = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("TPF_DB_PATH", &db_path)
+        .env("TPF_ARTIFACT_DIR", &artifact_dir)
+        .env("TPF_SESSION_ID", "session-a")
+        .args([
+            "read",
+            file_path.to_str().expect("utf8 path"),
+            "--offset",
+            "1",
+            "--limit",
+            "40",
+        ])
+        .output()
+        .expect("should run first read");
+    assert!(first.status.success());
+    let first_stdout = String::from_utf8_lossy(&first.stdout);
+    assert!(first_stdout.contains("line 1 value value value"));
+
+    let second = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("TPF_DB_PATH", &db_path)
+        .env("TPF_ARTIFACT_DIR", &artifact_dir)
+        .env("TPF_SESSION_ID", "session-a")
+        .args([
+            "read",
+            file_path.to_str().expect("utf8 path"),
+            "--offset",
+            "1",
+            "--limit",
+            "40",
+        ])
+        .output()
+        .expect("should run second read");
+    assert!(second.status.success());
+    let second_stdout = String::from_utf8_lossy(&second.stdout);
+    assert!(second_stdout.contains("[same as previous read in this session:"));
+    let second_handle = extract_detail_handle(&second_stdout).expect("reference handle");
+
+    let updated = content.replace("line 2 value value value", "line 2 value changed changed");
+    std::fs::write(&file_path, format!("{}\n", updated)).expect("should rewrite file");
+
+    let third = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("TPF_DB_PATH", &db_path)
+        .env("TPF_ARTIFACT_DIR", &artifact_dir)
+        .env("TPF_SESSION_ID", "session-a")
+        .args([
+            "read",
+            file_path.to_str().expect("utf8 path"),
+            "--offset",
+            "1",
+            "--limit",
+            "40",
+        ])
+        .output()
+        .expect("should run third read");
+    assert!(third.status.success());
+    let third_stdout = String::from_utf8_lossy(&third.stdout);
+    assert!(third_stdout.contains("@@ line 2 @@"));
+    assert!(third_stdout.contains("-line 2 value value value"));
+    assert!(third_stdout.contains("+line 2 value changed changed"));
+    let third_handle = extract_detail_handle(&third_stdout).expect("diff handle");
+    assert_ne!(second_handle, third_handle);
 }
 
 #[test]

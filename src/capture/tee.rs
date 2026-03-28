@@ -9,12 +9,18 @@ use std::path::PathBuf;
 
 use crate::config::TeeConfig;
 
+pub struct TeeCapture {
+    pub hint: String,
+    pub artifact_handle: Option<String>,
+}
+
 pub fn tee_and_hint(
     raw: &str,
     command_slug: &str,
+    source_cmd: &str,
     exit_code: i32,
     config: &TeeConfig,
-) -> Option<String> {
+) -> Option<TeeCapture> {
     // Check TPF_TEE=0 env var
     if std::env::var("TPF_TEE").unwrap_or_default() == "0" {
         return None;
@@ -34,10 +40,16 @@ pub fn tee_and_hint(
     }
 
     // Try to write tee file, silently return None on any error
-    write_tee_file(raw, command_slug, config)
+    write_tee_file(raw, command_slug, source_cmd, exit_code, config)
 }
 
-fn write_tee_file(raw: &str, command_slug: &str, config: &TeeConfig) -> Option<String> {
+fn write_tee_file(
+    raw: &str,
+    command_slug: &str,
+    source_cmd: &str,
+    exit_code: i32,
+    config: &TeeConfig,
+) -> Option<TeeCapture> {
     let tee_dir = dirs::home_dir()?.join(".local/share/tpf/tee");
     std::fs::create_dir_all(&tee_dir).ok()?;
     #[cfg(unix)]
@@ -83,7 +95,38 @@ fn write_tee_file(raw: &str, command_slug: &str, config: &TeeConfig) -> Option<S
     // Rotate: keep only last max_files
     rotate_tee_files(&tee_dir, config.max_files);
 
-    Some(format!("[full output: {}]", path.display()))
+    let artifact_handle = crate::artifacts::ArtifactStore::open().and_then(|store| {
+        store
+            .store_text(crate::artifacts::StoreRequest {
+                kind: "tee",
+                source_cmd,
+                content,
+                original_bytes: Some(raw.len()),
+                filter_type: Some("tee"),
+                exit_code: Some(exit_code),
+                session_id: std::env::var("TPF_SESSION_ID").ok().as_deref(),
+                parent_handle: None,
+                read_path: None,
+                read_offset: None,
+                read_limit: None,
+                read_mode: None,
+                content_hash: None,
+                max_bytes: Some(config.max_file_size),
+            })
+            .ok()
+            .map(|meta| meta.handle)
+    });
+
+    let mut hint = format!("[full output: {}]", path.display());
+    if let Some(handle) = artifact_handle.as_deref() {
+        hint.push('\n');
+        hint.push_str(&crate::artifacts::detail_hint(handle));
+    }
+
+    Some(TeeCapture {
+        hint,
+        artifact_handle,
+    })
 }
 
 fn rotate_tee_files(tee_dir: &PathBuf, max_files: usize) {
@@ -125,7 +168,13 @@ mod tests {
         let _lock = ENV_LOCK.lock().unwrap();
         let prev = std::env::var("TPF_TEE").ok();
         std::env::set_var("TPF_TEE", "0");
-        let result = tee_and_hint("x".repeat(1000).as_str(), "test", 1, &test_config());
+        let result = tee_and_hint(
+            "x".repeat(1000).as_str(),
+            "test",
+            "cargo test",
+            1,
+            &test_config(),
+        );
         assert!(result.is_none());
         std::env::remove_var("TPF_TEE");
         if let Some(v) = prev {
@@ -139,19 +188,25 @@ mod tests {
             mode: "never".to_string(),
             ..test_config()
         };
-        let result = tee_and_hint("x".repeat(1000).as_str(), "test", 1, &config);
+        let result = tee_and_hint("x".repeat(1000).as_str(), "test", "cargo test", 1, &config);
         assert!(result.is_none());
     }
 
     #[test]
     fn test_failures_only_success() {
-        let result = tee_and_hint("x".repeat(1000).as_str(), "test", 0, &test_config());
+        let result = tee_and_hint(
+            "x".repeat(1000).as_str(),
+            "test",
+            "cargo test",
+            0,
+            &test_config(),
+        );
         assert!(result.is_none());
     }
 
     #[test]
     fn test_min_size_skip() {
-        let result = tee_and_hint("short", "test", 1, &test_config());
+        let result = tee_and_hint("short", "test", "cargo test", 1, &test_config());
         assert!(result.is_none());
     }
 
@@ -161,11 +216,11 @@ mod tests {
         let prev_tee = std::env::var("TPF_TEE").ok();
         std::env::remove_var("TPF_TEE");
         let raw = "x".repeat(1000);
-        let result = tee_and_hint(&raw, "test_cmd", 1, &test_config());
+        let result = tee_and_hint(&raw, "test_cmd", "cargo test --lib", 1, &test_config());
         assert!(result.is_some());
         let hint = result.expect("should have hint");
-        assert!(hint.contains("[full output:"));
-        assert!(hint.contains("test_cmd"));
+        assert!(hint.hint.contains("[full output:"));
+        assert!(hint.hint.contains("test_cmd"));
         if let Some(v) = prev_tee {
             std::env::set_var("TPF_TEE", v);
         }
@@ -181,7 +236,7 @@ mod tests {
             ..test_config()
         };
         let raw = "x".repeat(1000);
-        let result = tee_and_hint(&raw, "always_test", 0, &config);
+        let result = tee_and_hint(&raw, "always_test", "cargo build", 0, &config);
         assert!(result.is_some());
         if let Some(v) = prev_tee {
             std::env::set_var("TPF_TEE", v);

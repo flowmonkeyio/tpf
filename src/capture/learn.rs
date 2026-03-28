@@ -66,6 +66,10 @@ struct CaptureEntry {
     filter_type: String,
     raw_file: String,
     filtered_file: String,
+    #[serde(default)]
+    raw_artifact: Option<String>,
+    #[serde(default)]
+    filtered_artifact: Option<String>,
     raw_bytes: usize,
     filtered_bytes: usize,
     project: String,
@@ -140,6 +144,49 @@ fn try_capture(
     // Load or create meta.json
     let meta_path = cmd_dir.join("meta.json");
     let mut meta = load_meta(&meta_path, &slug);
+    let artifact_store = crate::artifacts::ArtifactStore::open();
+    let raw_artifact = artifact_store.as_ref().and_then(|store| {
+        store
+            .store_text(crate::artifacts::StoreRequest {
+                kind: "learn-raw",
+                source_cmd: command,
+                content: &raw_content,
+                original_bytes: Some(raw.len()),
+                filter_type: Some(filter_type),
+                exit_code: Some(exit_code),
+                session_id: std::env::var("TPF_SESSION_ID").ok().as_deref(),
+                parent_handle: None,
+                read_path: None,
+                read_offset: None,
+                read_limit: None,
+                read_mode: None,
+                content_hash: None,
+                max_bytes: Some(512 * 1024),
+            })
+            .ok()
+            .map(|meta| meta.handle)
+    });
+    let filtered_artifact = artifact_store.as_ref().and_then(|store| {
+        store
+            .store_text(crate::artifacts::StoreRequest {
+                kind: "learn-filtered",
+                source_cmd: command,
+                content: filtered,
+                original_bytes: None,
+                filter_type: Some(filter_type),
+                exit_code: Some(exit_code),
+                session_id: std::env::var("TPF_SESSION_ID").ok().as_deref(),
+                parent_handle: raw_artifact.as_deref(),
+                read_path: None,
+                read_offset: None,
+                read_limit: None,
+                read_mode: None,
+                content_hash: None,
+                max_bytes: Some(512 * 1024),
+            })
+            .ok()
+            .map(|meta| meta.handle)
+    });
 
     meta.total_invocations += 1;
     meta.captures.push(CaptureEntry {
@@ -153,6 +200,8 @@ fn try_capture(
         filter_type: filter_type.to_string(),
         raw_file: raw_file.clone(),
         filtered_file: filtered_file.clone(),
+        raw_artifact,
+        filtered_artifact,
         raw_bytes: raw.len(),
         filtered_bytes: filtered.len(),
         project: std::env::current_dir()

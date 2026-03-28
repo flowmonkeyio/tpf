@@ -74,6 +74,7 @@ Your arguments are passed directly to the command — no extra shell layer, no q
 
 Prefer `TPF_LLM_TOOL={tool} tpf read /path/to/file --offset 120 --limit 40 --numbered` over `sed -n`, `nl`, or `cat -n` when you are exploring a file and do not plan to edit it immediately.
 Use the built-in read/edit flow only when exact original content is required for an edit.
+If tpf returns `[detail: tpf detail art_...]`, run `TPF_LLM_TOOL={tool} tpf detail <handle>` to recover the full stored content.
 
 ### Commands to NEVER prefix
 
@@ -102,7 +103,7 @@ Do NOT prefix: redirections (>, <), logical OR (||), background (&), or subshell
 TPF may trim output (remove noise lines, cap line count). When output is truncated, you'll see a note like `[882 total lines, showing first 200]`. If you need the full unfiltered output, use `tpf exec` as a fallback which runs the command through sh -c:
 - `TPF_LLM_TOOL={tool} tpf exec 'command here'`
 
-Failed commands always save full raw output to disk — the path is shown in the error hint."#,
+Failed commands always save full raw output to disk — the path is shown in the error hint. When artifact storage is available, the hint also includes a `tpf detail` handle for direct retrieval."#,
         tool = tool_name
     )
 }
@@ -540,7 +541,11 @@ fn setup_codex() -> Result<String> {
         if content.contains("TPF Token Proxy Filter") {
             result.push_str(&format!("  Already installed in {}", agents_path.display()));
         } else {
-            let new_content = format!("{}\n\n{}\n", content.trim_end(), &tool_instructions("codex"));
+            let new_content = format!(
+                "{}\n\n{}\n",
+                content.trim_end(),
+                &tool_instructions("codex")
+            );
             fs::write(&agents_path, new_content)
                 .with_context(|| format!("Failed to write: {}", agents_path.display()))?;
             result.push_str(&format!(

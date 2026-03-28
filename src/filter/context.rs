@@ -7,6 +7,9 @@ pub struct FilterContext {
     pub route: String,
     pub content_kind: String,
     pub exit_code: i32,
+    pub session_id: Option<String>,
+    pub artifact_id: Option<String>,
+    pub parent_artifact_id: Option<String>,
     pub read_path: Option<String>,
     pub read_offset: Option<usize>,
     pub read_limit: Option<usize>,
@@ -43,6 +46,12 @@ impl FilterContext {
             route,
             content_kind,
             exit_code,
+            session_id: std::env::var("TPF_SESSION_ID")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
+            artifact_id: None,
+            parent_artifact_id: None,
             read_path: None,
             read_offset: None,
             read_limit: None,
@@ -86,6 +95,21 @@ impl FilterContext {
         self.read_limit = read_limit;
         self.read_mode = Some(read_mode.into());
         self.content_hash = Some(content_hash.into());
+        self
+    }
+
+    pub fn with_session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = Some(session_id.into());
+        self
+    }
+
+    pub fn with_artifact_metadata(
+        mut self,
+        artifact_id: impl Into<String>,
+        parent_artifact_id: Option<String>,
+    ) -> Self {
+        self.artifact_id = Some(artifact_id.into());
+        self.parent_artifact_id = parent_artifact_id;
         self
     }
 }
@@ -309,5 +333,17 @@ mod tests {
         assert_eq!(ctx.read_limit, Some(25));
         assert_eq!(ctx.read_mode.as_deref(), Some("doc"));
         assert_eq!(ctx.content_hash.as_deref(), Some("deadbeef"));
+    }
+
+    #[test]
+    fn test_filter_context_reads_session_from_env() {
+        let prev = std::env::var("TPF_SESSION_ID").ok();
+        std::env::set_var("TPF_SESSION_ID", "session-demo");
+        let ctx = FilterContext::from_parts("git status", None, None, 0, false, false, None);
+        assert_eq!(ctx.session_id.as_deref(), Some("session-demo"));
+        std::env::remove_var("TPF_SESSION_ID");
+        if let Some(value) = prev {
+            std::env::set_var("TPF_SESSION_ID", value);
+        }
     }
 }

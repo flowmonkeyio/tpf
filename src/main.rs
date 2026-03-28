@@ -9,6 +9,7 @@
 //!
 //! Both paths go through `process_output()` for filtering, tracking, and learn capture.
 
+mod artifacts;
 mod capture;
 mod cli;
 mod config;
@@ -150,6 +151,11 @@ enum Commands {
         #[arg(long, help = "LLM tool for tracking (e.g. phalanx, claude)")]
         tool: Option<String>,
     },
+    /// Retrieve full content for an artifact handle
+    Detail {
+        #[arg(help = "Artifact handle emitted by tpf detail hints")]
+        handle: String,
+    },
     /// Read a file through TPF's filtering pipeline
     Read {
         #[arg(help = "Absolute or relative file path to read")]
@@ -246,6 +252,7 @@ fn main() {
             exit_code,
             tool,
         }) => filter_stdin(source_cmd, cmd, route, kind, exit_code, tool, cli.verbose),
+        Some(Commands::Detail { handle }) => cli::detail::run(handle),
         Some(Commands::Read {
             file_path,
             offset,
@@ -486,25 +493,33 @@ fn process_output(
     recipe_book: &filter::recipes::RecipeBook,
     verbose: bool,
 ) -> Result<()> {
+    let mut context = result.context;
+
     // When piped, keep explicit pipe intent intact. We still allow a conservative
     // cleanup pass that strips ANSI and compacts verbose paths, but we avoid recipes
     // and truncation-oriented fallbacks.
-    let (filtered, filter_type) = if result.context.piped {
-        filter::generic::filter_piped_output(&result.context, &result.raw)
+    let (filtered, filter_type) = if context.piped {
+        filter::generic::filter_piped_output(&context, &result.raw)
     } else {
-        filter::registry::filter_output(&result.context, &result.raw, recipe_book)
+        filter::registry::filter_output(&context, &result.raw, recipe_book)
     };
 
-    let hint = if result.context.exit_code != 0 {
+    let hint = if context.exit_code != 0 {
         capture::tee::tee_and_hint(
             &result.raw,
             &result.slug,
-            result.context.exit_code,
+            &context.source_cmd,
+            context.exit_code,
             &config.tee,
         )
     } else {
         None
     };
+    if let Some(ref tee_capture) = hint {
+        if let Some(handle) = tee_capture.artifact_handle.clone() {
+            context = context.with_artifact_metadata(handle, None);
+        }
+    }
 
     if !filtered.is_empty() {
         print!("{}", filtered);
@@ -512,8 +527,8 @@ fn process_output(
             println!();
         }
     }
-    if let Some(ref h) = hint {
-        eprintln!("{}", h);
+    if let Some(ref capture) = hint {
+        eprintln!("{}", capture.hint);
     }
 
     if verbose {
@@ -533,17 +548,19 @@ fn process_output(
 
     if capture::learn::is_active_with_config(config) {
         capture::learn::capture(
-            &result.context.source_cmd,
+            &context.source_cmd,
+            // Commands and reads can now store their full content in the artifact store,
+            // but learn mode still captures the rendered text for recipe development.
             &result.raw,
             &filtered,
             &filter_type,
-            result.context.exit_code,
+            context.exit_code,
         );
     }
 
     if !config.tracking.enabled {
-        if result.context.exit_code != 0 {
-            std::process::exit(result.context.exit_code);
+        if context.exit_code != 0 {
+            std::process::exit(context.exit_code);
         }
         return Ok(());
     }
@@ -555,11 +572,11 @@ fn process_output(
         &filtered,
         &filter_type,
         config.tracking.history_days,
-        &result.context,
+        &context,
     );
 
-    if result.context.exit_code != 0 {
-        std::process::exit(result.context.exit_code);
+    if context.exit_code != 0 {
+        std::process::exit(context.exit_code);
     }
 
     Ok(())

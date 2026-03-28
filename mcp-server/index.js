@@ -7,6 +7,7 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { randomUUID } from 'crypto';
 import { statSync } from 'fs';
 import { execFileSync, execSync } from 'child_process';
 
@@ -17,6 +18,7 @@ const TPF_PATH = process.env.TPF_PATH
     try { if (statSync(`${home}/.cargo/bin/tpf`).isFile()) return `${home}/.cargo/bin/tpf`; } catch {}
     return 'tpf';
   })();
+const MCP_SESSION_ID = process.env.TPF_SESSION_ID || `mcp-${process.pid}-${randomUUID()}`;
 
 function readThroughTpf(filePath, options = {}) {
   try {
@@ -38,6 +40,21 @@ function readThroughTpf(filePath, options = {}) {
     return execFileSync(TPF_PATH, args, {
       timeout: 5000,
       encoding: 'utf-8',
+      env: { ...process.env, TPF_SESSION_ID: MCP_SESSION_ID },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+  } catch (error) {
+    const details = error?.stderr?.toString()?.trim();
+    throw new Error(details || error.message);
+  }
+}
+
+function detailThroughTpf(handle) {
+  try {
+    return execFileSync(TPF_PATH, ['detail', handle], {
+      timeout: 5000,
+      encoding: 'utf-8',
+      env: { ...process.env, TPF_SESSION_ID: MCP_SESSION_ID },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
   } catch (error) {
@@ -66,6 +83,17 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         required: ['file_path'],
       },
     },
+    {
+      name: 'tpf_detail',
+      description: 'Retrieve the full stored content for a handle returned by tpf read or failure/detail hints.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          handle: { type: 'string', description: 'Artifact handle from a [detail: tpf detail ...] hint' },
+        },
+        required: ['handle'],
+      },
+    },
   ],
 }));
 
@@ -84,6 +112,15 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       return { content: [{ type: 'text', text: result }] };
     } catch (e) {
       return { content: [{ type: 'text', text: `Error reading ${args.file_path}: ${e.message}` }], isError: true };
+    }
+  }
+
+  if (name === 'tpf_detail') {
+    try {
+      const result = detailThroughTpf(args.handle);
+      return { content: [{ type: 'text', text: result }] };
+    } catch (e) {
+      return { content: [{ type: 'text', text: `Error retrieving ${args.handle}: ${e.message}` }], isError: true };
     }
   }
 

@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS commands (
     exit_code INTEGER DEFAULT 0,
     route TEXT DEFAULT 'command',
     content_kind TEXT DEFAULT 'generic',
+    session_id TEXT DEFAULT '',
+    artifact_id TEXT DEFAULT '',
+    parent_artifact_id TEXT DEFAULT '',
     read_path TEXT DEFAULT '',
     read_offset INTEGER,
     read_limit INTEGER,
@@ -45,6 +48,8 @@ CREATE INDEX IF NOT EXISTS idx_llm_tool ON commands(llm_tool);
 CREATE INDEX IF NOT EXISTS idx_base_cmd ON commands(base_cmd);
 CREATE INDEX IF NOT EXISTS idx_normalized_cmd ON commands(normalized_cmd);
 CREATE INDEX IF NOT EXISTS idx_route ON commands(route);
+CREATE INDEX IF NOT EXISTS idx_session_id ON commands(session_id);
+CREATE INDEX IF NOT EXISTS idx_artifact_id ON commands(artifact_id);
 CREATE INDEX IF NOT EXISTS idx_read_path ON commands(read_path);
 CREATE INDEX IF NOT EXISTS idx_content_hash ON commands(content_hash);
 CREATE INDEX IF NOT EXISTS idx_pipeline_pattern ON commands(pipeline_pattern);
@@ -458,6 +463,21 @@ impl Tracker {
             );
             conn.pragma_update(None, "user_version", 8)?;
         }
+        if version < 9 {
+            let _ =
+                conn.execute_batch("ALTER TABLE commands ADD COLUMN session_id TEXT DEFAULT ''");
+            let _ =
+                conn.execute_batch("ALTER TABLE commands ADD COLUMN artifact_id TEXT DEFAULT ''");
+            let _ = conn.execute_batch(
+                "ALTER TABLE commands ADD COLUMN parent_artifact_id TEXT DEFAULT ''",
+            );
+            let _ = conn
+                .execute_batch("CREATE INDEX IF NOT EXISTS idx_session_id ON commands(session_id)");
+            let _ = conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_artifact_id ON commands(artifact_id)",
+            );
+            conn.pragma_update(None, "user_version", 9)?;
+        }
 
         Ok(Self {
             conn,
@@ -533,8 +553,8 @@ impl Tracker {
             context.normalized_cmd.clone()
         };
         self.conn.execute(
-            "INSERT INTO commands (timestamp, original_cmd, base_cmd, normalized_cmd, tpf_cmd, input_tokens, output_tokens, saved_tokens, savings_pct, exec_time_ms, exit_code, route, content_kind, read_path, read_offset, read_limit, read_mode, content_hash, project_path, llm_tool, llm_model, filter_type, pipeline_pattern)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+            "INSERT INTO commands (timestamp, original_cmd, base_cmd, normalized_cmd, tpf_cmd, input_tokens, output_tokens, saved_tokens, savings_pct, exec_time_ms, exit_code, route, content_kind, session_id, artifact_id, parent_artifact_id, read_path, read_offset, read_limit, read_mode, content_hash, project_path, llm_tool, llm_model, filter_type, pipeline_pattern)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
             params![
                 timestamp,
                 original_cmd,
@@ -549,6 +569,9 @@ impl Tracker {
                 context.exit_code,
                 &context.route,
                 &context.content_kind,
+                context.session_id.as_deref().unwrap_or(""),
+                context.artifact_id.as_deref().unwrap_or(""),
+                context.parent_artifact_id.as_deref().unwrap_or(""),
                 context.read_path.as_deref().unwrap_or(""),
                 context.read_offset.map(|value| value as i64),
                 context.read_limit.map(|value| value as i64),
@@ -1675,7 +1698,9 @@ mod tests {
             false,
             Some("codex".to_string()),
         )
-        .with_read_metadata("/tmp/demo.md", 5, Some(20), "doc", "abc123");
+        .with_session_id("session-read")
+        .with_read_metadata("/tmp/demo.md", 5, Some(20), "doc", "abc123")
+        .with_artifact_metadata("art_current", Some("art_parent".to_string()));
 
         tracker
             .record_with_context(
@@ -1694,25 +1719,31 @@ mod tests {
         let row = tracker
             .conn
             .query_row(
-                "SELECT read_path, read_offset, read_limit, read_mode, content_hash FROM commands LIMIT 1",
+                "SELECT session_id, artifact_id, parent_artifact_id, read_path, read_offset, read_limit, read_mode, content_hash FROM commands LIMIT 1",
                 [],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
                         row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
                     ))
                 },
             )
             .expect("should query stored read metadata");
 
-        assert_eq!(row.0, "/tmp/demo.md");
-        assert_eq!(row.1, 5);
-        assert_eq!(row.2, 20);
-        assert_eq!(row.3, "doc");
-        assert_eq!(row.4, "abc123");
+        assert_eq!(row.0, "session-read");
+        assert_eq!(row.1, "art_current");
+        assert_eq!(row.2, "art_parent");
+        assert_eq!(row.3, "/tmp/demo.md");
+        assert_eq!(row.4, 5);
+        assert_eq!(row.5, 20);
+        assert_eq!(row.6, "doc");
+        assert_eq!(row.7, "abc123");
         std::fs::remove_file(&db_path).ok();
     }
 

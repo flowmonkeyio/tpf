@@ -63,6 +63,7 @@ tpf read src/main.rs --offset 120 --limit 40 --numbered
 ```
 
 Use the built-in `Read` tool only when you will immediately edit the file and need exact raw content.
+If a read returns `[detail: tpf detail art_...]`, use `tpf detail <handle>` to recover the full stored slice.
 
 ## Fallback: tpf exec
 
@@ -75,7 +76,7 @@ tpf exec 'sudo git log | head'
 ## Understanding filtered output
 
 TPF may truncate output. You'll see notes like `[882 total lines, showing first 200]`.
-Failed commands save full raw output to disk — the path is shown in the error hint.
+Failed commands save full raw output to disk, and reads/failures may also emit `[detail: tpf detail art_...]` handles for progressive disclosure.
 
 ## Recipes
 
