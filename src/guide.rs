@@ -48,8 +48,11 @@ Redirections (>, <), logical OR (||), background (&), subshells ($(), backticks)
 Pipe arbitrary text through the recipe pipeline:
 
 ```
-echo "$text" | tpf filter --cmd jest --tool claude -v
+echo "$text" | tpf filter --source-cmd "cargo test" --route prompt-compress --kind test --tool claude -v
 ```
+
+`--cmd` still works as a legacy alias, but `--source-cmd` is preferred because it
+lets tpf match recipes against the real upstream command.
 
 ## Fallback: tpf exec
 

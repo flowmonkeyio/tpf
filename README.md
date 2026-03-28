@@ -170,12 +170,12 @@ When piped, recipe filtering is skipped — the agent already shaped the output 
 Filter arbitrary text through the recipe pipeline without running a command. Useful for LLM integrators routing prompt text or log dumps through tpf:
 
 ```sh
-echo "$prompt_text" | tpf filter --cmd jest --tool phalanx -v
+echo "$prompt_text" | tpf filter --source-cmd "jest --runInBand" --route prompt-compress --kind test --tool phalanx -v
 # stdout: filtered text
 # stderr: tpf filter: 2356 tokens in, 2148 tokens out, 208 saved (8.8%)
 ```
 
-The `--cmd` flag controls recipe matching (e.g. `--cmd jest` matches recipes with `match_command = "^jest"`). Same filter cascade as command output — no hardcoded compression, just recipes.
+Use `--source-cmd` to tell tpf what command produced the text, `--route` to label how it arrived (`stdin`, `prompt-compress`, `mcp-read`, etc.), and `--kind` when you already know the content type. `--cmd` still works as a legacy alias for `--source-cmd`. Same filter cascade as command output — no hardcoded compression, just recipes.
 
 ## MCP Server (Claude Code)
 

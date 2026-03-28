@@ -8,7 +8,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { readFileSync, statSync } from 'fs';
-import { execSync } from 'child_process';
+import { execFileSync, execSync } from 'child_process';
 
 const TPF_PATH = process.env.TPF_PATH
   || (() => {
@@ -18,10 +18,35 @@ const TPF_PATH = process.env.TPF_PATH
     return 'tpf';
   })();
 
-function filterThroughTpf(content, cmd = 'read') {
+function inferContentKind(filePath) {
+  const lower = String(filePath || '').toLowerCase();
+  if (/\.(rs|go|py|js|jsx|ts|tsx|java|c|cc|cpp|h|hpp|rb|php|swift|kt|m|mm|scala|sh|zsh|bash|sql|toml|yaml|yml|tf|vue)$/.test(lower)) {
+    return 'code';
+  }
+  if (/\.(md|txt|rst|adoc)$/.test(lower)) {
+    return 'doc';
+  }
+  if (/\.(json|json5)$/.test(lower)) {
+    return 'json';
+  }
+  if (/\.(jsonl|log)$/.test(lower)) {
+    return 'log';
+  }
+  return 'read';
+}
+
+function filterThroughTpf(content, options = {}) {
   if (!content) return content;
   try {
-    const result = execSync(`"${TPF_PATH}" filter --cmd ${cmd} --tool claude -v`, {
+    const result = execFileSync(TPF_PATH, [
+      'filter',
+      '--source-cmd', options.sourceCmd || 'read',
+      '--route', options.route || 'mcp-read',
+      '--kind', options.kind || 'read',
+      '--exit-code', String(options.exitCode ?? 0),
+      '--tool', 'claude',
+      '-v',
+    ], {
       input: content,
       timeout: 5000,
       encoding: 'utf-8',
@@ -71,7 +96,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       // Add line numbers (like cat -n)
       const numbered = slice.map((line, i) => `${String(offset + i + 1).padStart(6)} ${line}`).join('\n');
 
-      const result = filterThroughTpf(numbered, 'read');
+      const result = filterThroughTpf(numbered, {
+        sourceCmd: `read ${args.file_path}`,
+        route: 'mcp-read',
+        kind: inferContentKind(args.file_path),
+        exitCode: 0,
+      });
 
       return { content: [{ type: 'text', text: result }] };
     } catch (e) {

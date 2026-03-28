@@ -6,6 +6,7 @@
 use lazy_static::lazy_static;
 use regex::{Regex, RegexSet};
 
+use super::context::FilterContext;
 use super::recipes::RecipeBook;
 use crate::utils::strip_ansi;
 
@@ -74,22 +75,28 @@ pub fn apply_filter(category: &str, _cmd: &str, output: &str) -> String {
 /// The brain's unified filter decision: recipe > stub > passthrough.
 /// Returns (filtered_output, filter_type_string).
 pub fn filter_output(
-    cmd: &str,
+    context: &FilterContext,
     output: &str,
     recipes: &RecipeBook,
-    project: &str,
 ) -> (String, String) {
     // 1. Check recipes (more specific, learned knowledge)
-    if let Some(recipe) = recipes.find(cmd, project) {
-        let filtered = recipe.apply(output);
-        return (filtered, format!("recipe:{}", recipe.name));
+    for cmd in context.matching_commands() {
+        if let Some(recipe) = recipes.find(cmd, &context.project_path) {
+            let filtered = recipe.apply(output);
+            return (filtered, format!("recipe:{}", recipe.name));
+        }
     }
 
     // 2. Check hardcoded stubs (generic knowledge)
-    let classification = classify_command(cmd);
+    let stub_cmd = if !context.normalized_cmd.is_empty() {
+        context.normalized_cmd.as_str()
+    } else {
+        context.source_cmd.as_str()
+    };
+    let classification = classify_command(stub_cmd);
     match classification {
         Classification::Supported { ref category } => {
-            (apply_filter(category, cmd, output), "stub".to_string())
+            (apply_filter(category, stub_cmd, output), "stub".to_string())
         }
         _ => (strip_ansi(output), "passthrough".to_string()),
     }

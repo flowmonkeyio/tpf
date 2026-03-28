@@ -41,7 +41,7 @@ Reads a file with tpf token compression. Accepts:
 | `offset` | number | no | Start line number (1-based) |
 | `limit` | number | no | Number of lines to read |
 
-Returns numbered lines (like `cat -n`) filtered through tpf recipes matching `--cmd read`.
+Returns numbered lines (like `cat -n`) filtered through tpf with `--source-cmd "read <file>"`, `--route mcp-read`, and an inferred content kind (`code`, `doc`, `json`, `log`, or `read`).
 
 ### When to use `tpf_read` vs `Read`
 

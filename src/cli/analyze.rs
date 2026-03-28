@@ -290,7 +290,17 @@ fn run_live_test(test_cmd: &str, project_filter: Option<&str>) -> Result<()> {
         }
         None => utils::resolve_project_root(),
     };
-    let (filtered, filter_type) = registry::filter_output(test_cmd, &raw, &recipe_book, &project);
+    let mut context = crate::filter::context::FilterContext::from_parts(
+        test_cmd,
+        Some("analyze-live-test"),
+        None,
+        exit_code,
+        false,
+        false,
+        None,
+    );
+    context.project_path = project.clone();
+    let (filtered, filter_type) = registry::filter_output(&context, &raw, &recipe_book);
 
     let input_tokens = utils::estimate_tokens(&raw);
     let output_tokens = utils::estimate_tokens(&filtered);
@@ -358,8 +368,17 @@ fn run_dry_run(pattern: &str, project_filter: Option<&str>) -> Result<()> {
         let raw_content =
             std::fs::read_to_string(&sample.raw_path).unwrap_or_else(|_| sample.content.clone());
 
-        let (filtered, filter_type) =
-            registry::filter_output(&sample.full_command, &raw_content, &recipe_book, &project);
+        let mut context = crate::filter::context::FilterContext::from_parts(
+            &sample.full_command,
+            Some("analyze-dry-run"),
+            None,
+            0,
+            false,
+            false,
+            None,
+        );
+        context.project_path = project.clone();
+        let (filtered, filter_type) = registry::filter_output(&context, &raw_content, &recipe_book);
 
         let input_tokens = utils::estimate_tokens(&raw_content);
         let output_tokens = utils::estimate_tokens(&filtered);

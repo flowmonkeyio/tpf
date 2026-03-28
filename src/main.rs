@@ -124,8 +124,29 @@ enum Commands {
     Guide,
     /// Filter text from stdin through the recipe pipeline
     Filter {
-        #[arg(long, help = "Command name for recipe matching (e.g. 'jest', 'psql')")]
+        #[arg(
+            long,
+            help = "Original source command for recipe matching (e.g. 'cargo test', 'psql -c ...')"
+        )]
+        source_cmd: Option<String>,
+        #[arg(long, hide = true, help = "Legacy alias for --source-cmd")]
         cmd: Option<String>,
+        #[arg(
+            long,
+            help = "Filtering route label (e.g. stdin, prompt-compress, mcp-read)"
+        )]
+        route: Option<String>,
+        #[arg(
+            long,
+            help = "Content kind (auto, generic, read, code, doc, json, log, test, structured)"
+        )]
+        kind: Option<String>,
+        #[arg(
+            long,
+            help = "Exit code associated with the payload",
+            default_value_t = 0
+        )]
+        exit_code: i32,
         #[arg(long, help = "LLM tool for tracking (e.g. phalanx, claude)")]
         tool: Option<String>,
     },
@@ -196,7 +217,14 @@ fn main() {
         Some(Commands::RecipeInstall { project, filename }) => {
             filter::recipes::install_from_stdin(project, filename)
         }
-        Some(Commands::Filter { cmd, tool }) => filter_stdin(cmd, tool, cli.verbose),
+        Some(Commands::Filter {
+            source_cmd,
+            cmd,
+            route,
+            kind,
+            exit_code,
+            tool,
+        }) => filter_stdin(source_cmd, cmd, route, kind, exit_code, tool, cli.verbose),
         Some(Commands::Init { tool }) => cli::setup::init(tool),
         Some(Commands::Uninstall { tool }) => cli::setup::uninstall(tool),
         Some(Commands::Exec { args }) => execute_shell_pipeline(args, cli.verbose),
@@ -257,7 +285,15 @@ fn handle_learn(action: Option<String>) -> Result<()> {
 /// Filter arbitrary text from stdin through the recipe pipeline.
 /// Same filter cascade as command output: recipe > stub > passthrough.
 /// No hardcoded compression — if you want dedup/blank-collapse, use a recipe.
-fn filter_stdin(cmd: Option<String>, tool: Option<String>, verbose: bool) -> Result<()> {
+fn filter_stdin(
+    source_cmd: Option<String>,
+    legacy_cmd: Option<String>,
+    route: Option<String>,
+    kind: Option<String>,
+    exit_code: i32,
+    tool: Option<String>,
+    verbose: bool,
+) -> Result<()> {
     use std::io::Read;
 
     let mut input = String::new();
@@ -270,14 +306,21 @@ fn filter_stdin(cmd: Option<String>, tool: Option<String>, verbose: bool) -> Res
 
     let config = config::Config::load().unwrap_or_default();
     let recipe_book = filter::recipes::RecipeBook::load();
-    let project_path = utils::resolve_project_root();
-
-    // Use --cmd for recipe matching, default to "filter"
-    let match_cmd = cmd.as_deref().unwrap_or("filter");
+    let source_cmd = source_cmd
+        .or(legacy_cmd)
+        .unwrap_or_else(|| "filter".to_string());
+    let context = filter::context::FilterContext::from_parts(
+        &source_cmd,
+        route.as_deref().or(Some("stdin")),
+        kind.as_deref(),
+        exit_code,
+        false,
+        false,
+        tool.clone(),
+    );
 
     // Same cascade as process_output: recipe > stub > passthrough
-    let (filtered, filter_type) =
-        filter::registry::filter_output(match_cmd, &input, &recipe_book, &project_path);
+    let (filtered, filter_type) = filter::registry::filter_output(&context, &input, &recipe_book);
 
     // Output filtered text to stdout
     print!("{}", filtered);
@@ -305,24 +348,26 @@ fn filter_stdin(cmd: Option<String>, tool: Option<String>, verbose: bool) -> Res
     // Track (always, same as normal path — even 0% savings for analytics)
     if config.tracking.enabled {
         let db_path = config.resolve_db_path();
-        let llm_tool = tool.unwrap_or_else(|| std::env::var("TPF_LLM_TOOL").unwrap_or_default());
-        let llm_model = std::env::var("TPF_LLM_MODEL").unwrap_or_default();
-        let project = utils::resolve_project_root();
+        let tpf_cmd = format!(
+            "tpf filter --source-cmd {} --route {} --kind {} --exit-code {}",
+            utils::shell_quote(&context.source_cmd),
+            utils::shell_quote(&context.route),
+            utils::shell_quote(&context.content_kind),
+            context.exit_code,
+        );
 
         if let Ok(tracker) = tracking::Tracker::new(&db_path) {
             let tracker = tracker.with_history_days(config.tracking.history_days);
-            let _ = tracker.record(
-                &format!("filter {}", match_cmd),
-                &format!("tpf filter {}", match_cmd),
+            let _ = tracker.record_with_context(
+                &context.source_cmd,
+                &tpf_cmd,
                 input_tokens,
                 output_tokens,
                 saved,
                 pct,
                 0,
-                &project,
-                &llm_tool,
-                &llm_model,
                 &filter_type,
+                &context,
             );
         }
     }
@@ -331,13 +376,10 @@ fn filter_stdin(cmd: Option<String>, tool: Option<String>, verbose: bool) -> Res
 }
 
 struct ExecutionResult {
-    full_cmd: String,
-    classify_cmd: String,
     tpf_cmd: String,
     raw: String,
-    exit_code: i32,
     slug: String,
-    piped: bool,
+    context: filter::context::FilterContext,
 }
 
 /// Pipe input through a shell command, returning (output, exit_code).
@@ -406,23 +448,21 @@ fn process_output(
     recipe_book: &filter::recipes::RecipeBook,
     verbose: bool,
 ) -> Result<()> {
-    let project_path = utils::resolve_project_root();
-
     // When piped, skip recipe filtering — the agent explicitly piped to control
     // output size (e.g. `| head -120`). Applying max_lines would truncate further.
-    let (filtered, filter_type) = if result.piped {
+    let (filtered, filter_type) = if result.context.piped {
         (utils::strip_ansi(&result.raw), "piped".to_string())
     } else {
-        filter::registry::filter_output(
-            &result.classify_cmd,
-            &result.raw,
-            recipe_book,
-            &project_path,
-        )
+        filter::registry::filter_output(&result.context, &result.raw, recipe_book)
     };
 
-    let hint = if result.exit_code != 0 {
-        capture::tee::tee_and_hint(&result.raw, &result.slug, result.exit_code, &config.tee)
+    let hint = if result.context.exit_code != 0 {
+        capture::tee::tee_and_hint(
+            &result.raw,
+            &result.slug,
+            result.context.exit_code,
+            &config.tee,
+        )
     } else {
         None
     };
@@ -454,33 +494,33 @@ fn process_output(
 
     if capture::learn::is_active_with_config(config) {
         capture::learn::capture(
-            &result.full_cmd,
+            &result.context.source_cmd,
             &result.raw,
             &filtered,
             &filter_type,
-            result.exit_code,
+            result.context.exit_code,
         );
     }
 
     if !config.tracking.enabled {
-        if result.exit_code != 0 {
-            std::process::exit(result.exit_code);
+        if result.context.exit_code != 0 {
+            std::process::exit(result.context.exit_code);
         }
         return Ok(());
     }
     let db_path = config.resolve_db_path();
     timer.track(
         &db_path,
-        &result.full_cmd,
         &result.tpf_cmd,
         &result.raw,
         &filtered,
         &filter_type,
         config.tracking.history_days,
+        &result.context,
     );
 
-    if result.exit_code != 0 {
-        std::process::exit(result.exit_code);
+    if result.context.exit_code != 0 {
+        std::process::exit(result.context.exit_code);
     }
 
     Ok(())
@@ -555,6 +595,15 @@ fn execute_filtered(args: Vec<OsString>, verbose: bool) -> Result<()> {
     } else {
         full_cmd.clone()
     };
+    let context = filter::context::FilterContext::from_parts(
+        &tracking_cmd,
+        Some("command"),
+        None,
+        final_exit_code,
+        pipe_cmd.is_some(),
+        false,
+        None,
+    );
 
     let result = ExecutionResult {
         tpf_cmd: if pipe_cmd.is_some() {
@@ -566,12 +615,9 @@ fn execute_filtered(args: Vec<OsString>, verbose: bool) -> Result<()> {
         } else {
             format!("tpf {}", full_cmd)
         },
-        classify_cmd: full_cmd,
-        full_cmd: tracking_cmd,
         raw: final_output,
-        exit_code: final_exit_code,
         slug,
-        piped: pipe_cmd.is_some(),
+        context,
     };
 
     process_output(result, timer, &config, &recipe_book, verbose)
@@ -583,16 +629,24 @@ fn execute_shell_pipeline(args: Vec<String>, verbose: bool) -> Result<()> {
         anyhow::bail!("No command provided");
     }
 
-    let classify_cmd = utils::extract_first_pipe_segment(&full_cmd).to_string();
-
     let config = config::Config::load().unwrap_or_default();
     let recipe_book = filter::recipes::RecipeBook::load();
+    let has_pipe = utils::extract_first_pipe_segment(&full_cmd) != full_cmd;
+    let context = filter::context::FilterContext::from_parts(
+        &full_cmd,
+        Some("exec"),
+        None,
+        0,
+        has_pipe,
+        true,
+        None,
+    );
 
     if verbose {
-        let classification = filter::registry::classify_command(&classify_cmd);
+        let classification = filter::registry::classify_command(&context.normalized_cmd);
         eprintln!(
-            "tpf exec: cmd={:?} classify={:?} classification={:?}",
-            full_cmd, classify_cmd, classification
+            "tpf exec: cmd={:?} normalized={:?} classification={:?}",
+            full_cmd, context.normalized_cmd, classification
         );
         if !recipe_book.is_empty() {
             eprintln!("tpf: {} recipes loaded", recipe_book.list().len());
@@ -602,8 +656,18 @@ fn execute_shell_pipeline(args: Vec<String>, verbose: bool) -> Result<()> {
     let timer = tracking::TimedExecution::start();
     let (stdout, stderr, exit_code) = utils::execute_command("sh", &["-c", &full_cmd])
         .with_context(|| format!("Failed to execute pipeline: {}", full_cmd))?;
+    let context = filter::context::FilterContext::from_parts(
+        &full_cmd,
+        Some("exec"),
+        None,
+        exit_code,
+        has_pipe,
+        true,
+        None,
+    );
 
-    let slug: String = classify_cmd
+    let slug: String = context
+        .normalized_cmd
         .split_whitespace()
         .next()
         .unwrap_or("cmd")
@@ -611,16 +675,11 @@ fn execute_shell_pipeline(args: Vec<String>, verbose: bool) -> Result<()> {
         .map(|c| if c.is_alphanumeric() { c } else { '_' })
         .collect();
 
-    let has_pipe = classify_cmd != full_cmd;
-
     let result = ExecutionResult {
         tpf_cmd: format!("tpf exec {}", utils::shell_quote(&full_cmd)),
-        classify_cmd,
-        full_cmd,
         raw: combine_output(stdout, stderr),
-        exit_code,
         slug,
-        piped: has_pipe,
+        context,
     };
 
     process_output(result, timer, &config, &recipe_book, verbose)

@@ -18,12 +18,16 @@ CREATE TABLE IF NOT EXISTS commands (
     timestamp TEXT NOT NULL,
     original_cmd TEXT NOT NULL,
     base_cmd TEXT NOT NULL DEFAULT '',
+    normalized_cmd TEXT NOT NULL DEFAULT '',
     tpf_cmd TEXT NOT NULL,
     input_tokens INTEGER NOT NULL,
     output_tokens INTEGER NOT NULL,
     saved_tokens INTEGER NOT NULL,
     savings_pct REAL NOT NULL,
     exec_time_ms INTEGER DEFAULT 0,
+    exit_code INTEGER DEFAULT 0,
+    route TEXT DEFAULT 'command',
+    content_kind TEXT DEFAULT 'generic',
     project_path TEXT DEFAULT '',
     llm_tool TEXT DEFAULT '',
     llm_model TEXT DEFAULT '',
@@ -34,6 +38,8 @@ CREATE INDEX IF NOT EXISTS idx_timestamp ON commands(timestamp);
 CREATE INDEX IF NOT EXISTS idx_project ON commands(project_path);
 CREATE INDEX IF NOT EXISTS idx_llm_tool ON commands(llm_tool);
 CREATE INDEX IF NOT EXISTS idx_base_cmd ON commands(base_cmd);
+CREATE INDEX IF NOT EXISTS idx_normalized_cmd ON commands(normalized_cmd);
+CREATE INDEX IF NOT EXISTS idx_route ON commands(route);
 CREATE INDEX IF NOT EXISTS idx_pipeline_pattern ON commands(pipeline_pattern);
 "#;
 
@@ -394,6 +400,43 @@ impl Tracker {
             }
             conn.pragma_update(None, "user_version", 6)?;
         }
+        if version < 7 {
+            let _ = conn.execute_batch(
+                "ALTER TABLE commands ADD COLUMN normalized_cmd TEXT NOT NULL DEFAULT ''",
+            );
+            let _ =
+                conn.execute_batch("ALTER TABLE commands ADD COLUMN exit_code INTEGER DEFAULT 0");
+            let _ =
+                conn.execute_batch("ALTER TABLE commands ADD COLUMN route TEXT DEFAULT 'command'");
+            let _ = conn.execute_batch(
+                "ALTER TABLE commands ADD COLUMN content_kind TEXT DEFAULT 'generic'",
+            );
+            let _ = conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_normalized_cmd ON commands(normalized_cmd)",
+            );
+            let _ = conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_route ON commands(route)");
+
+            let mut stmt =
+                conn.prepare("SELECT id, original_cmd FROM commands WHERE normalized_cmd = ''")?;
+            let rows: Vec<(i64, String)> = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .filter_map(|r| r.ok())
+                .collect();
+            for (id, cmd) in &rows {
+                let normalized = crate::filter::context::normalize_source_command(cmd);
+                let _ = conn.execute(
+                    "UPDATE commands SET normalized_cmd = ?1 WHERE id = ?2",
+                    params![normalized, id],
+                );
+            }
+
+            let _ = conn.execute(
+                "UPDATE commands SET route = CASE WHEN original_cmd LIKE 'filter %' THEN 'stdin' ELSE 'command' END WHERE route = ''",
+                [],
+            );
+
+            conn.pragma_update(None, "user_version", 7)?;
+        }
 
         Ok(Self {
             conn,
@@ -421,25 +464,73 @@ impl Tracker {
         llm_model: &str,
         filter_type: &str,
     ) -> Result<()> {
+        let mut context = crate::filter::context::FilterContext::from_parts(
+            original_cmd,
+            None,
+            None,
+            0,
+            false,
+            false,
+            None,
+        );
+        context.project_path = project_path.to_string();
+        context.llm_tool = llm_tool.to_string();
+        context.llm_model = llm_model.to_string();
+
+        self.record_with_context(
+            original_cmd,
+            tpf_cmd,
+            input_tokens,
+            output_tokens,
+            saved_tokens,
+            savings_pct,
+            exec_time_ms,
+            filter_type,
+            &context,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_with_context(
+        &self,
+        original_cmd: &str,
+        tpf_cmd: &str,
+        input_tokens: usize,
+        output_tokens: usize,
+        saved_tokens: usize,
+        savings_pct: f64,
+        exec_time_ms: u64,
+        filter_type: &str,
+        context: &crate::filter::context::FilterContext,
+    ) -> Result<()> {
         let timestamp = Utc::now().to_rfc3339();
         let base_cmd = extract_base_cmd(original_cmd);
         let pipeline_pattern = crate::utils::extract_pipeline_pattern(original_cmd);
+        let normalized_cmd = if context.normalized_cmd.is_empty() {
+            crate::filter::context::normalize_source_command(original_cmd)
+        } else {
+            context.normalized_cmd.clone()
+        };
         self.conn.execute(
-            "INSERT INTO commands (timestamp, original_cmd, base_cmd, tpf_cmd, input_tokens, output_tokens, saved_tokens, savings_pct, exec_time_ms, project_path, llm_tool, llm_model, filter_type, pipeline_pattern)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            "INSERT INTO commands (timestamp, original_cmd, base_cmd, normalized_cmd, tpf_cmd, input_tokens, output_tokens, saved_tokens, savings_pct, exec_time_ms, exit_code, route, content_kind, project_path, llm_tool, llm_model, filter_type, pipeline_pattern)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 timestamp,
                 original_cmd,
                 base_cmd,
+                normalized_cmd,
                 tpf_cmd,
                 input_tokens as i64,
                 output_tokens as i64,
                 saved_tokens as i64,
                 savings_pct,
                 exec_time_ms as i64,
-                project_path,
-                llm_tool,
-                llm_model,
+                context.exit_code,
+                &context.route,
+                &context.content_kind,
+                &context.project_path,
+                &context.llm_tool,
+                &context.llm_model,
                 filter_type,
                 pipeline_pattern,
             ],
@@ -1037,12 +1128,12 @@ impl TimedExecution {
     pub fn track(
         &self,
         db_path: &Path,
-        original_cmd: &str,
         tpf_cmd: &str,
         raw: &str,
         filtered: &str,
         filter_type: &str,
         history_days: u32,
+        context: &crate::filter::context::FilterContext,
     ) {
         let elapsed_ms = self.start.elapsed().as_millis() as u64;
         let input_tokens = estimate_tokens(raw);
@@ -1054,25 +1145,19 @@ impl TimedExecution {
             0.0
         };
 
-        let llm_tool = std::env::var("TPF_LLM_TOOL").unwrap_or_default();
-        let llm_model = std::env::var("TPF_LLM_MODEL").unwrap_or_default();
-        let project_path = crate::utils::resolve_project_root();
-
         // Silently ignore tracking errors
         if let Ok(tracker) = Tracker::new(db_path) {
             let tracker = tracker.with_history_days(history_days);
-            let _ = tracker.record(
-                original_cmd,
+            let _ = tracker.record_with_context(
+                &context.source_cmd,
                 tpf_cmd,
                 input_tokens,
                 output_tokens,
                 saved_tokens,
                 savings_pct,
                 elapsed_ms,
-                &project_path,
-                &llm_tool,
-                &llm_model,
                 filter_type,
+                context,
             );
         }
     }
@@ -1473,14 +1558,23 @@ mod tests {
         let db_path = temp_db();
         let timer = TimedExecution::start();
         std::thread::sleep(std::time::Duration::from_millis(10));
+        let context = crate::filter::context::FilterContext::from_parts(
+            "git status",
+            Some("command"),
+            None,
+            0,
+            false,
+            false,
+            Some("codex".to_string()),
+        );
         timer.track(
             &db_path,
-            "git status",
             "tpf git status",
             "raw output with many words to count as tokens",
             "filtered",
             "stub",
             90,
+            &context,
         );
         let tracker = Tracker::new(&db_path).expect("should open tracker");
         let recent = tracker
@@ -1488,6 +1582,57 @@ mod tests {
             .expect("should get recent");
         assert_eq!(recent.len(), 1);
         assert!(recent[0].exec_time_ms >= 10);
+        std::fs::remove_file(&db_path).ok();
+    }
+
+    #[test]
+    fn test_record_with_context_persists_phase_zero_metadata() {
+        let db_path = temp_db();
+        let tracker = Tracker::new(&db_path).expect("should create tracker");
+        let context = crate::filter::context::FilterContext::from_parts(
+            "env RUST_LOG=debug cargo test -- --nocapture",
+            Some("prompt-compress"),
+            Some("test"),
+            1,
+            false,
+            false,
+            Some("codex".to_string()),
+        );
+
+        tracker
+            .record_with_context(
+                &context.source_cmd,
+                "tpf filter --source-cmd 'cargo test'",
+                100,
+                40,
+                60,
+                60.0,
+                15,
+                "recipe:test-summary",
+                &context,
+            )
+            .expect("should record with context");
+
+        let row = tracker
+            .conn
+            .query_row(
+                "SELECT normalized_cmd, exit_code, route, content_kind FROM commands LIMIT 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .expect("should query stored metadata");
+
+        assert_eq!(row.0, "cargo test -- --nocapture");
+        assert_eq!(row.1, 1);
+        assert_eq!(row.2, "prompt-compress");
+        assert_eq!(row.3, "test");
         std::fs::remove_file(&db_path).ok();
     }
 

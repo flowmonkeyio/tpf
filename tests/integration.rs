@@ -125,6 +125,71 @@ fn test_filter_stdin() {
 }
 
 #[test]
+fn test_filter_stdin_source_cmd_tracks_metadata() {
+    use rusqlite::Connection;
+    use std::io::Write;
+    use std::process::Stdio;
+    use tempfile::tempdir;
+
+    let tmp = tempdir().expect("should create tempdir");
+    let db_path = tmp.path().join("phase0.db");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("TPF_DB_PATH", &db_path)
+        .args([
+            "filter",
+            "--source-cmd",
+            "env RUST_LOG=debug cargo test -- --nocapture",
+            "--route",
+            "prompt-compress",
+            "--kind",
+            "test",
+            "--exit-code",
+            "1",
+            "--tool",
+            "codex",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("should spawn");
+
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"Compiling demo\nFinished test profile\n")
+        .expect("write stdin");
+
+    let output = child.wait_with_output().expect("should complete");
+    assert!(output.status.success());
+
+    let conn = Connection::open(&db_path).expect("should open tracking db");
+    let row = conn
+        .query_row(
+            "SELECT original_cmd, normalized_cmd, exit_code, route, content_kind FROM commands LIMIT 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .expect("should read tracked row");
+
+    assert_eq!(row.0, "env RUST_LOG=debug cargo test -- --nocapture");
+    assert_eq!(row.1, "cargo test -- --nocapture");
+    assert_eq!(row.2, 1);
+    assert_eq!(row.3, "prompt-compress");
+    assert_eq!(row.4, "test");
+}
+
+#[test]
 fn test_echo_passthrough() {
     let output = tpf_bin()
         .args(["echo", "hello"])
