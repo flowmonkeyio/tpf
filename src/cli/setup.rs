@@ -70,6 +70,11 @@ Prefix ALL shell commands with `TPF_LLM_TOOL={tool} tpf`:
 
 Your arguments are passed directly to the command — no extra shell layer, no quoting changes. Write the command exactly as you would without tpf, just add the prefix.
 
+### Read-only file exploration
+
+Prefer `TPF_LLM_TOOL={tool} tpf read /path/to/file --offset 120 --limit 40 --numbered` over `sed -n`, `nl`, or `cat -n` when you are exploring a file and do not plan to edit it immediately.
+Use the built-in read/edit flow only when exact original content is required for an edit.
+
 ### Commands to NEVER prefix
 
 cd, echo, cat, head, tail, mkdir, rm, mv, cp, chmod, pwd, export, source, set, unset, alias, read, printf, test, true, false, which, touch.

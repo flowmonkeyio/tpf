@@ -54,6 +54,16 @@ echo "$text" | tpf filter --source-cmd "cargo test" --route prompt-compress --ki
 `--cmd` still works as a legacy alias, but `--source-cmd` is preferred because it
 lets tpf match recipes against the real upstream command.
 
+## Read-only file exploration
+
+Prefer `tpf read` over `sed -n`, `nl`, or `cat -n` when you want to inspect a file without editing it:
+
+```
+tpf read src/main.rs --offset 120 --limit 40 --numbered
+```
+
+Use the built-in `Read` tool only when you will immediately edit the file and need exact raw content.
+
 ## Fallback: tpf exec
 
 For commands needing full shell interpretation (sudo + pipe):

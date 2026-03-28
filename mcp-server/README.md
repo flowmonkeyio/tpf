@@ -1,6 +1,6 @@
 # tpf MCP Server
 
-MCP server that provides a `tpf_read` tool for Claude Code. Reads files through tpf's recipe pipeline to compress content before it enters the context window.
+MCP server that provides a `tpf_read` tool for Claude Code. It shells out to `tpf read`, so MCP reads use the same slicing, numbering, filtering, and tracking flow as CLI reads.
 
 ## Install
 
@@ -41,7 +41,7 @@ Reads a file with tpf token compression. Accepts:
 | `offset` | number | no | Start line number (1-based) |
 | `limit` | number | no | Number of lines to read |
 
-Returns numbered lines (like `cat -n`) filtered through tpf with `--source-cmd "read <file>"`, `--route mcp-read`, and an inferred content kind (`code`, `doc`, `json`, `log`, or `read`).
+Returns numbered lines (like `cat -n`) from `tpf read <file> --numbered --route mcp-read --mode auto`. The Rust CLI owns line slicing and tracking, so MCP stays a thin wrapper.
 
 ### When to use `tpf_read` vs `Read`
 
@@ -78,4 +78,4 @@ tpf gain           # see overall savings
 tpf gain --history # see recent reads with per-file savings
 ```
 
-MCP reads appear as `filter read` in the dashboard.
+MCP reads appear as `read <file>` in the dashboard with dedicated read metadata.

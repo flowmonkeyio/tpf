@@ -7,7 +7,7 @@
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { readFileSync, statSync } from 'fs';
+import { statSync } from 'fs';
 import { execFileSync, execSync } from 'child_process';
 
 const TPF_PATH = process.env.TPF_PATH
@@ -18,44 +18,31 @@ const TPF_PATH = process.env.TPF_PATH
     return 'tpf';
   })();
 
-function inferContentKind(filePath) {
-  const lower = String(filePath || '').toLowerCase();
-  if (/\.(rs|go|py|js|jsx|ts|tsx|java|c|cc|cpp|h|hpp|rb|php|swift|kt|m|mm|scala|sh|zsh|bash|sql|toml|yaml|yml|tf|vue)$/.test(lower)) {
-    return 'code';
-  }
-  if (/\.(md|txt|rst|adoc)$/.test(lower)) {
-    return 'doc';
-  }
-  if (/\.(json|json5)$/.test(lower)) {
-    return 'json';
-  }
-  if (/\.(jsonl|log)$/.test(lower)) {
-    return 'log';
-  }
-  return 'read';
-}
-
-function filterThroughTpf(content, options = {}) {
-  if (!content) return content;
+function readThroughTpf(filePath, options = {}) {
   try {
-    const result = execFileSync(TPF_PATH, [
-      'filter',
-      '--source-cmd', options.sourceCmd || 'read',
+    const args = [
+      'read',
+      filePath,
+      '--mode', options.mode || 'auto',
       '--route', options.route || 'mcp-read',
-      '--kind', options.kind || 'read',
-      '--exit-code', String(options.exitCode ?? 0),
       '--tool', 'claude',
-      '-v',
-    ], {
-      input: content,
+      '--numbered',
+    ];
+    if (typeof options.offset === 'number') {
+      args.push('--offset', String(options.offset));
+    }
+    if (typeof options.limit === 'number') {
+      args.push('--limit', String(options.limit));
+    }
+
+    return execFileSync(TPF_PATH, args, {
       timeout: 5000,
       encoding: 'utf-8',
       stdio: ['pipe', 'pipe', 'pipe'],
     });
-    // tpf -v writes stats to stderr — visible in MCP server logs
-    return result;
-  } catch {
-    return content;
+  } catch (error) {
+    const details = error?.stderr?.toString()?.trim();
+    throw new Error(details || error.message);
   }
 }
 
@@ -87,20 +74,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
   if (name === 'tpf_read') {
     try {
-      const raw = readFileSync(args.file_path, 'utf-8');
-      const lines = raw.split('\n');
-      const offset = (args.offset || 1) - 1;
-      const limit = args.limit || lines.length;
-      const slice = lines.slice(offset, offset + limit);
-
-      // Add line numbers (like cat -n)
-      const numbered = slice.map((line, i) => `${String(offset + i + 1).padStart(6)} ${line}`).join('\n');
-
-      const result = filterThroughTpf(numbered, {
-        sourceCmd: `read ${args.file_path}`,
+      const result = readThroughTpf(args.file_path, {
+        offset: args.offset,
+        limit: args.limit,
+        mode: 'auto',
         route: 'mcp-read',
-        kind: inferContentKind(args.file_path),
-        exitCode: 0,
       });
 
       return { content: [{ type: 'text', text: result }] };

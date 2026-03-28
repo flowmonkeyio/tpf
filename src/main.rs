@@ -27,7 +27,7 @@ use std::ffi::OsString;
     name = "tpf",
     version,
     about = "Token Proxy Filter — minimize LLM token consumption",
-    after_help = "Run any command through TPF:\n  tpf git status\n  tpf cargo test\n  tpf ls -la\n\nSupported: git, cargo, ls, eza, exa, find, tree (more in Phase 2)"
+    after_help = "Run any command through TPF:\n  tpf git status\n  tpf cargo test\n  tpf ls -la\n  tpf read README.md --offset 120 --limit 40 --numbered\n\nSupported: git, cargo, ls, eza, exa, find, tree, and first-class read exploration"
 )]
 struct Cli {
     #[arg(short, long, global = true)]
@@ -150,6 +150,27 @@ enum Commands {
         #[arg(long, help = "LLM tool for tracking (e.g. phalanx, claude)")]
         tool: Option<String>,
     },
+    /// Read a file through TPF's filtering pipeline
+    Read {
+        #[arg(help = "Absolute or relative file path to read")]
+        file_path: String,
+        #[arg(long, help = "Start line number (1-based)", default_value_t = 1)]
+        offset: usize,
+        #[arg(long, help = "Number of lines to read")]
+        limit: Option<usize>,
+        #[arg(
+            long,
+            help = "Read mode metadata (auto, read, code, doc, json, log)",
+            default_value = "auto"
+        )]
+        mode: String,
+        #[arg(long, help = "Prefix output with line numbers")]
+        numbered: bool,
+        #[arg(long, hide = true, help = "Internal route label for wrappers")]
+        route: Option<String>,
+        #[arg(long, hide = true, help = "LLM tool for tracking (e.g. claude, codex)")]
+        tool: Option<String>,
+    },
     /// Run a shell pipeline with TPF filtering and tracking
     Exec {
         #[arg(trailing_var_arg = true, required = true)]
@@ -225,6 +246,24 @@ fn main() {
             exit_code,
             tool,
         }) => filter_stdin(source_cmd, cmd, route, kind, exit_code, tool, cli.verbose),
+        Some(Commands::Read {
+            file_path,
+            offset,
+            limit,
+            mode,
+            numbered,
+            route,
+            tool,
+        }) => cli::read::run(
+            file_path,
+            Some(offset),
+            limit,
+            mode,
+            numbered,
+            route,
+            tool,
+            cli.verbose,
+        ),
         Some(Commands::Init { tool }) => cli::setup::init(tool),
         Some(Commands::Uninstall { tool }) => cli::setup::uninstall(tool),
         Some(Commands::Exec { args }) => execute_shell_pipeline(args, cli.verbose),

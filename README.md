@@ -86,7 +86,7 @@ A single `rg` across a large log file hits the 5MB output cap — 1.3M tokens du
 - **`rg` is the biggest win.** AI agents grep large log files and codebases constantly. Without filtering, a single `rg` across a 500K-line log dumps 5MB into context. tpf's recipe caps it to the relevant matches.
 - **`git diff` saves 92%.** Agents run diffs across many files — most of the output is unchanged context lines the LLM doesn't need.
 - **`go test` saves 72%.** Hundreds of `Compiling`/`Running` lines stripped to just pass/fail summaries.
-- **Commands without recipes still get tracked.** Unsupported commands now fall through a generic fallback layer first, but `sed`, `nl`, and other read-style commands stay conservative until a dedicated read path lands.
+- **Read-heavy exploration now has a dedicated path.** Unsupported commands still get tracked, but read-only exploration should move from `sed`/`nl` to `tpf read`, which preserves exact slices and records read metadata separately.
 
 ## Install
 
@@ -176,11 +176,21 @@ echo "$prompt_text" | tpf filter --source-cmd "jest --runInBand" --route prompt-
 # stderr: tpf filter: 2356 tokens in, 2148 tokens out, 208 saved (8.8%)
 ```
 
-Use `--source-cmd` to tell tpf what command produced the text, `--route` to label how it arrived (`stdin`, `prompt-compress`, `mcp-read`, etc.), and `--kind` when you already know the content type. `--cmd` still works as a legacy alias for `--source-cmd`. Same filter cascade as command output — no hardcoded compression, just recipes.
+Use `--source-cmd` to tell tpf what command produced the text, `--route` to label how it arrived (`stdin`, `prompt-compress`, `mcp-read`, etc.), and `--kind` when you already know the content type. `--cmd` still works as a legacy alias for `--source-cmd`.
+
+## First-Class Reads
+
+For read-only exploration from the CLI, use `tpf read` instead of `sed -n`, `nl`, or `cat -n`:
+
+```sh
+tpf read README.md --offset 120 --limit 40 --numbered
+```
+
+`tpf read` keeps exact line-slice semantics, tracks read metadata separately, and routes MCP reads through the same code path.
 
 ## MCP Server (Claude Code)
 
-tpf includes an MCP server that provides a `tpf_read` tool — a drop-in replacement for Claude Code's built-in `Read` tool that compresses file content through tpf recipes before it enters the context window.
+tpf includes an MCP server that provides a `tpf_read` tool — a drop-in replacement for Claude Code's built-in `Read` tool. The MCP wrapper now shells out to `tpf read`, so CLI reads and MCP reads share the same slicing, numbering, filtering, and tracking flow.
 
 ```sh
 cd mcp-server && npm install
@@ -199,7 +209,7 @@ Add to your project's `.mcp.json`:
 }
 ```
 
-Add the [agent prompt](#agent-prompt) to your `CLAUDE.md` to teach agents how to use both `tpf_read` and tpf command filtering. Savings depend on your `read` recipes — the MCP server passes `--cmd read` and lets the recipe pipeline handle compression. See [mcp-server/README.md](mcp-server/README.md) for setup and recipe details.
+Add the [agent prompt](#agent-prompt) to your `CLAUDE.md` to teach agents how to use both `tpf_read` and tpf command filtering. Savings depend on your `read` recipes — `tpf_read` now calls `tpf read`, which tags reads with dedicated metadata while preserving exact slice semantics. See [mcp-server/README.md](mcp-server/README.md) for setup and recipe details.
 
 ## Supported Commands
 
@@ -426,7 +436,7 @@ Copy this block into your project's `CLAUDE.md`, `AGENTS.md`, or equivalent. Rem
 
 tpf is installed as a CLI proxy and MCP server that compresses command output and file reads before they enter your context window.
 
-**Reading files:** Use `tpf_read` (MCP tool) instead of `Read` for any file you are NOT planning to edit. Same parameters: file_path, offset, limit. Use `Read` only when you will immediately `Edit` that file — `Edit` needs exact original content.
+**Reading files:** Use `tpf read /path --offset N --limit M --numbered` for read-only CLI exploration, and use `tpf_read` (MCP tool) instead of `Read` when the MCP server is available. Use the built-in `Read` tool only when you will immediately `Edit` that file — `Edit` needs exact original content.
 
 **Running commands:** Prefix with `tpf`: `tpf git status`, `tpf cargo test`, `tpf ls -la`.
 Never prefix: cd, echo, cat, head, tail, mkdir, rm, mv, cp, chmod, pwd, export, source, touch, which, true, false.
@@ -448,6 +458,7 @@ src/
   config.rs     ~/.config/tpf/config.toml (serde + TOML defaults)
   registry.rs   RegexSet command classification + stub filters + rewrite logic
   rewrite.rs    tpf rewrite entry point (hook adapter protocol)
+  read.rs       first-class `tpf read` flow: exact line slices + read tracking metadata
   tracking.rs   SQLite: record, query, aggregate, pipeline patterns
   recipes.rs    TOML recipe engine: load, match, branching + structured filter pipeline
   gain.rs       Analytics dashboard (terminal tables + JSON export)

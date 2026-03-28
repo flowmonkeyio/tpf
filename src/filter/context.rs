@@ -7,6 +7,11 @@ pub struct FilterContext {
     pub route: String,
     pub content_kind: String,
     pub exit_code: i32,
+    pub read_path: Option<String>,
+    pub read_offset: Option<usize>,
+    pub read_limit: Option<usize>,
+    pub read_mode: Option<String>,
+    pub content_hash: Option<String>,
     pub project_path: String,
     pub llm_tool: String,
     pub llm_model: String,
@@ -38,6 +43,11 @@ impl FilterContext {
             route,
             content_kind,
             exit_code,
+            read_path: None,
+            read_offset: None,
+            read_limit: None,
+            read_mode: None,
+            content_hash: None,
             project_path: crate::utils::resolve_project_root(),
             llm_tool: llm_tool_override
                 .filter(|tool| !tool.trim().is_empty())
@@ -61,6 +71,22 @@ impl FilterContext {
             crate::utils::extract_first_pipe_segment(&self.normalized_cmd),
         );
         commands
+    }
+
+    pub fn with_read_metadata(
+        mut self,
+        read_path: impl Into<String>,
+        read_offset: usize,
+        read_limit: Option<usize>,
+        read_mode: impl Into<String>,
+        content_hash: impl Into<String>,
+    ) -> Self {
+        self.read_path = Some(read_path.into());
+        self.read_offset = Some(read_offset);
+        self.read_limit = read_limit;
+        self.read_mode = Some(read_mode.into());
+        self.content_hash = Some(content_hash.into());
+        self
     }
 }
 
@@ -139,7 +165,8 @@ fn infer_content_kind(source_cmd: &str, normalized_cmd: &str, route: &str) -> St
     }
     .to_ascii_lowercase();
 
-    if route == "mcp-read"
+    if route == "read"
+        || route == "mcp-read"
         || cmd.starts_with("read ")
         || cmd.starts_with("sed ")
         || cmd.starts_with("nl ")
@@ -262,5 +289,25 @@ mod tests {
                 "cargo test -- --nocapture"
             ]
         );
+    }
+
+    #[test]
+    fn test_with_read_metadata_sets_read_fields() {
+        let ctx = FilterContext::from_parts(
+            "read /tmp/demo.md",
+            Some("read"),
+            Some("read"),
+            0,
+            false,
+            false,
+            Some("codex".to_string()),
+        )
+        .with_read_metadata("/tmp/demo.md", 10, Some(25), "doc", "deadbeef");
+
+        assert_eq!(ctx.read_path.as_deref(), Some("/tmp/demo.md"));
+        assert_eq!(ctx.read_offset, Some(10));
+        assert_eq!(ctx.read_limit, Some(25));
+        assert_eq!(ctx.read_mode.as_deref(), Some("doc"));
+        assert_eq!(ctx.content_hash.as_deref(), Some("deadbeef"));
     }
 }

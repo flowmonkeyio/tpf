@@ -190,6 +190,65 @@ fn test_filter_stdin_source_cmd_tracks_metadata() {
 }
 
 #[test]
+fn test_read_tracks_read_metadata_and_numbers_lines() {
+    use rusqlite::Connection;
+    use tempfile::tempdir;
+
+    let tmp = tempdir().expect("should create tempdir");
+    let db_path = tmp.path().join("read.db");
+    let file_path = tmp.path().join("notes.md");
+    std::fs::write(&file_path, "alpha\nbeta\n\ngamma\n").expect("should write file");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("TPF_DB_PATH", &db_path)
+        .args([
+            "read",
+            file_path.to_str().expect("utf8 path"),
+            "--offset",
+            "2",
+            "--limit",
+            "2",
+            "--mode",
+            "auto",
+            "--numbered",
+        ])
+        .output()
+        .expect("should run read");
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("     2 beta"));
+    assert!(stdout.contains("     3 "));
+
+    let conn = Connection::open(&db_path).expect("should open tracking db");
+    let row = conn
+        .query_row(
+            "SELECT route, content_kind, read_path, read_offset, read_limit, read_mode, content_hash FROM commands LIMIT 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
+            },
+        )
+        .expect("should read tracked row");
+
+    assert_eq!(row.0, "read");
+    assert_eq!(row.1, "read");
+    assert_eq!(row.2, file_path.to_str().expect("utf8 path"));
+    assert_eq!(row.3, 2);
+    assert_eq!(row.4, 2);
+    assert_eq!(row.5, "doc");
+    assert!(!row.6.is_empty());
+}
+
+#[test]
 fn test_echo_passthrough() {
     let output = tpf_bin()
         .args(["echo", "hello"])

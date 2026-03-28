@@ -28,6 +28,11 @@ CREATE TABLE IF NOT EXISTS commands (
     exit_code INTEGER DEFAULT 0,
     route TEXT DEFAULT 'command',
     content_kind TEXT DEFAULT 'generic',
+    read_path TEXT DEFAULT '',
+    read_offset INTEGER,
+    read_limit INTEGER,
+    read_mode TEXT DEFAULT '',
+    content_hash TEXT DEFAULT '',
     project_path TEXT DEFAULT '',
     llm_tool TEXT DEFAULT '',
     llm_model TEXT DEFAULT '',
@@ -40,6 +45,8 @@ CREATE INDEX IF NOT EXISTS idx_llm_tool ON commands(llm_tool);
 CREATE INDEX IF NOT EXISTS idx_base_cmd ON commands(base_cmd);
 CREATE INDEX IF NOT EXISTS idx_normalized_cmd ON commands(normalized_cmd);
 CREATE INDEX IF NOT EXISTS idx_route ON commands(route);
+CREATE INDEX IF NOT EXISTS idx_read_path ON commands(read_path);
+CREATE INDEX IF NOT EXISTS idx_content_hash ON commands(content_hash);
 CREATE INDEX IF NOT EXISTS idx_pipeline_pattern ON commands(pipeline_pattern);
 "#;
 
@@ -437,6 +444,20 @@ impl Tracker {
 
             conn.pragma_update(None, "user_version", 7)?;
         }
+        if version < 8 {
+            let _ = conn.execute_batch("ALTER TABLE commands ADD COLUMN read_path TEXT DEFAULT ''");
+            let _ = conn.execute_batch("ALTER TABLE commands ADD COLUMN read_offset INTEGER");
+            let _ = conn.execute_batch("ALTER TABLE commands ADD COLUMN read_limit INTEGER");
+            let _ = conn.execute_batch("ALTER TABLE commands ADD COLUMN read_mode TEXT DEFAULT ''");
+            let _ =
+                conn.execute_batch("ALTER TABLE commands ADD COLUMN content_hash TEXT DEFAULT ''");
+            let _ = conn
+                .execute_batch("CREATE INDEX IF NOT EXISTS idx_read_path ON commands(read_path)");
+            let _ = conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_content_hash ON commands(content_hash)",
+            );
+            conn.pragma_update(None, "user_version", 8)?;
+        }
 
         Ok(Self {
             conn,
@@ -512,8 +533,8 @@ impl Tracker {
             context.normalized_cmd.clone()
         };
         self.conn.execute(
-            "INSERT INTO commands (timestamp, original_cmd, base_cmd, normalized_cmd, tpf_cmd, input_tokens, output_tokens, saved_tokens, savings_pct, exec_time_ms, exit_code, route, content_kind, project_path, llm_tool, llm_model, filter_type, pipeline_pattern)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            "INSERT INTO commands (timestamp, original_cmd, base_cmd, normalized_cmd, tpf_cmd, input_tokens, output_tokens, saved_tokens, savings_pct, exec_time_ms, exit_code, route, content_kind, read_path, read_offset, read_limit, read_mode, content_hash, project_path, llm_tool, llm_model, filter_type, pipeline_pattern)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 timestamp,
                 original_cmd,
@@ -528,6 +549,11 @@ impl Tracker {
                 context.exit_code,
                 &context.route,
                 &context.content_kind,
+                context.read_path.as_deref().unwrap_or(""),
+                context.read_offset.map(|value| value as i64),
+                context.read_limit.map(|value| value as i64),
+                context.read_mode.as_deref().unwrap_or(""),
+                context.content_hash.as_deref().unwrap_or(""),
                 &context.project_path,
                 &context.llm_tool,
                 &context.llm_model,
@@ -1633,6 +1659,60 @@ mod tests {
         assert_eq!(row.1, 1);
         assert_eq!(row.2, "prompt-compress");
         assert_eq!(row.3, "test");
+        std::fs::remove_file(&db_path).ok();
+    }
+
+    #[test]
+    fn test_record_with_context_persists_read_metadata() {
+        let db_path = temp_db();
+        let tracker = Tracker::new(&db_path).expect("should create tracker");
+        let context = crate::filter::context::FilterContext::from_parts(
+            "read /tmp/demo.md",
+            Some("read"),
+            Some("read"),
+            0,
+            false,
+            false,
+            Some("codex".to_string()),
+        )
+        .with_read_metadata("/tmp/demo.md", 5, Some(20), "doc", "abc123");
+
+        tracker
+            .record_with_context(
+                &context.source_cmd,
+                "tpf read /tmp/demo.md --offset 5 --limit 20",
+                80,
+                40,
+                40,
+                50.0,
+                12,
+                "recipe:read-doc",
+                &context,
+            )
+            .expect("should record read metadata");
+
+        let row = tracker
+            .conn
+            .query_row(
+                "SELECT read_path, read_offset, read_limit, read_mode, content_hash FROM commands LIMIT 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                    ))
+                },
+            )
+            .expect("should query stored read metadata");
+
+        assert_eq!(row.0, "/tmp/demo.md");
+        assert_eq!(row.1, 5);
+        assert_eq!(row.2, 20);
+        assert_eq!(row.3, "doc");
+        assert_eq!(row.4, "abc123");
         std::fs::remove_file(&db_path).ok();
     }
 
