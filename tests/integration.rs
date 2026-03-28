@@ -456,6 +456,108 @@ fn test_repeated_read_in_same_session_returns_reference_then_diff() {
 }
 
 #[test]
+fn test_execution_shaping_tracks_effective_git_status_command() {
+    use rusqlite::Connection;
+    use tempfile::tempdir;
+
+    let tmp = tempdir().expect("should create tempdir");
+    let repo = tmp.path().join("repo");
+    let db_path = tmp.path().join("phase5.db");
+    let config_path = tmp.path().join("tpf-config.toml");
+    std::fs::create_dir_all(&repo).expect("should create repo");
+    std::fs::write(
+        &config_path,
+        "[execution_shaping]\nenabled = true\nprofiles = [\"git_status_porcelain_v1\"]\n",
+    )
+    .expect("should write config");
+
+    let init = Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(&repo)
+        .output()
+        .expect("git init should run");
+    assert!(init.status.success());
+
+    std::fs::write(repo.join("notes.txt"), "hello\n").expect("should write file");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("TPF_DB_PATH", &db_path)
+        .env("TPF_CONFIG_PATH", &config_path)
+        .current_dir(&repo)
+        .args(["git", "status"])
+        .output()
+        .expect("should run tpf git status");
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("?? notes.txt"));
+    assert!(stdout.contains("## "));
+
+    let conn = Connection::open(&db_path).expect("should open tracking db");
+    let row = conn
+        .query_row(
+            "SELECT original_cmd, effective_cmd, injected_profile FROM commands LIMIT 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .expect("should read tracked row");
+
+    assert_eq!(row.0, "git status");
+    assert_eq!(row.1, "git status --porcelain=v1 --branch");
+    assert_eq!(row.2, "git_status_porcelain_v1");
+}
+
+#[test]
+fn test_execution_shaping_is_disabled_without_profile_config() {
+    use rusqlite::Connection;
+    use tempfile::tempdir;
+
+    let tmp = tempdir().expect("should create tempdir");
+    let repo = tmp.path().join("repo");
+    let db_path = tmp.path().join("phase5-default.db");
+    let config_path = tmp.path().join("empty-config.toml");
+    std::fs::create_dir_all(&repo).expect("should create repo");
+    std::fs::write(&config_path, "").expect("should write config");
+
+    let init = Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(&repo)
+        .output()
+        .expect("git init should run");
+    assert!(init.status.success());
+
+    std::fs::write(repo.join("notes.txt"), "hello\n").expect("should write file");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("TPF_DB_PATH", &db_path)
+        .env("TPF_CONFIG_PATH", &config_path)
+        .current_dir(&repo)
+        .args(["git", "status"])
+        .output()
+        .expect("should run tpf git status");
+
+    assert!(output.status.success());
+
+    let conn = Connection::open(&db_path).expect("should open tracking db");
+    let row = conn
+        .query_row(
+            "SELECT effective_cmd, injected_profile FROM commands LIMIT 1",
+            [],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .expect("should read tracked row");
+
+    assert!(row.0.is_empty());
+    assert!(row.1.is_empty());
+}
+
+#[test]
 fn test_echo_passthrough() {
     let output = tpf_bin()
         .args(["echo", "hello"])

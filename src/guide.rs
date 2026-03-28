@@ -3,7 +3,8 @@
 pub const AGENT_GUIDE: &str = r#"# TPF (Token Proxy Filter) — Agent Instructions
 
 TPF intercepts command output and strips noise before it reaches your context window.
-Your arguments pass through exactly — no quoting changes, no extra shell layer.
+Your arguments pass through exactly by default — no quoting changes, no extra shell layer.
+If a project explicitly enables execution-shaping profiles in `config.toml`, selected direct commands may run through machine-friendly variants instead.
 
 ## Prefix commands with tpf
 

@@ -34,6 +34,8 @@ The harder problem: every project is different. A monorepo's test output looks n
 
 tpf sits between the LLM tool and the shell. It filters noise, tracks savings per command and project, and captures output for AI-assisted filter generation. The more you use it, the better it gets.
 
+By default, tpf preserves exact argv for direct commands. If you want to trade that guarantee for more structured output on selected commands, tpf also supports opt-in execution-shaping profiles in config.
+
 ### Not a hardcoded solution
 
 tpf ships with built-in filters for common commands (git, cargo, ls, find, tree), but the real power is **TOML recipes** — project-specific filters you create or let AI generate. Each project gets its own recipes, tuned to its output patterns.
@@ -125,6 +127,22 @@ tpf guide
 `tpf init` creates hook adapters for your LLM tools and writes starter recipes to `~/.config/tpf/recipes/` covering git, test runners, and rg out of the box.
 
 That's it. No config files needed. tpf works out of the box.
+
+## Optional Execution Shaping
+
+Execution shaping is off by default. When enabled, tpf can run specific direct commands through machine-friendly variants while still tracking the original command separately.
+
+```toml
+[execution_shaping]
+enabled = true
+profiles = ["git_status_porcelain_v1"]
+```
+
+Today the built-in profile is:
+
+- `git_status_porcelain_v1` — exact `git status` becomes `git status --porcelain=v1 --branch`
+
+This only applies to direct external commands such as `tpf git status`. It does not rewrite `tpf exec`, `tpf filter`, `tpf read`, or `TPF_PIPE` flows. Tracking keeps `original_cmd` unchanged and records the shaped `effective_cmd` plus `injected_profile`.
 
 ## How It Works
 

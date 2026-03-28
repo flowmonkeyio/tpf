@@ -13,6 +13,7 @@ mod artifacts;
 mod capture;
 mod cli;
 mod config;
+mod execution_shaping;
 mod filter;
 mod guide;
 mod starter_recipes;
@@ -591,8 +592,6 @@ fn execute_filtered(args: Vec<OsString>, verbose: bool) -> Result<()> {
         anyhow::bail!("No command provided");
     }
 
-    let cmd_name = &str_args[0];
-    let cmd_args: Vec<&str> = str_args[1..].iter().map(|s| s.as_str()).collect();
     let full_cmd = str_args.join(" ");
     let pipe_cmd = std::env::var("TPF_PIPE").ok().filter(|s| !s.is_empty());
     // Clear so it doesn't leak to the child command
@@ -618,10 +617,32 @@ fn execute_filtered(args: Vec<OsString>, verbose: bool) -> Result<()> {
         }
     }
 
+    let original_cmd_name = str_args[0].clone();
+    let original_cmd_args = str_args[1..].to_vec();
+    let command_shape = if pipe_cmd.is_some() {
+        execution_shaping::CommandShape::passthrough(&original_cmd_name, &original_cmd_args)
+    } else {
+        execution_shaping::shape_external_command(
+            &original_cmd_name,
+            &original_cmd_args,
+            &config.execution_shaping,
+        )
+    };
+    let cmd_args: Vec<&str> = command_shape.args.iter().map(|s| s.as_str()).collect();
+
+    if verbose {
+        if let Some(ref profile) = command_shape.injected_profile {
+            eprintln!(
+                "tpf: execution profile={:?} effective_cmd={:?}",
+                profile, command_shape.effective_cmd
+            );
+        }
+    }
+
     let timer = tracking::TimedExecution::start();
 
     // Run the command with exact argv
-    let (stdout, stderr, exit_code) = utils::execute_command(cmd_name, &cmd_args)
+    let (stdout, stderr, exit_code) = utils::execute_command(&command_shape.cmd_name, &cmd_args)
         .with_context(|| format!("Failed to execute: {}", full_cmd))?;
 
     // If TPF_PIPE is set, pipe combined output through the pipe command
@@ -640,7 +661,7 @@ fn execute_filtered(args: Vec<OsString>, verbose: bool) -> Result<()> {
         exit_code
     };
 
-    let slug: String = cmd_name
+    let slug: String = original_cmd_name
         .chars()
         .map(|c| if c.is_alphanumeric() { c } else { '_' })
         .collect();
@@ -651,15 +672,18 @@ fn execute_filtered(args: Vec<OsString>, verbose: bool) -> Result<()> {
     } else {
         full_cmd.clone()
     };
-    let context = filter::context::FilterContext::from_parts(
+    let mut context = filter::context::FilterContext::from_parts(
         &tracking_cmd,
         Some("command"),
-        None,
+        command_shape.content_kind.as_deref(),
         final_exit_code,
         pipe_cmd.is_some(),
         false,
         None,
     );
+    if let Some(profile) = command_shape.injected_profile.clone() {
+        context = context.with_effective_command(command_shape.effective_cmd.clone(), profile);
+    }
 
     let result = ExecutionResult {
         tpf_cmd: if pipe_cmd.is_some() {

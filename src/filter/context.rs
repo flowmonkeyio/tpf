@@ -4,6 +4,9 @@
 pub struct FilterContext {
     pub source_cmd: String,
     pub normalized_cmd: String,
+    pub effective_cmd: Option<String>,
+    pub normalized_effective_cmd: Option<String>,
+    pub injected_profile: Option<String>,
     pub route: String,
     pub content_kind: String,
     pub exit_code: i32,
@@ -43,6 +46,9 @@ impl FilterContext {
         Self {
             source_cmd,
             normalized_cmd,
+            effective_cmd: None,
+            normalized_effective_cmd: None,
+            injected_profile: None,
             route,
             content_kind,
             exit_code,
@@ -69,6 +75,25 @@ impl FilterContext {
 
     pub fn matching_commands(&self) -> Vec<&str> {
         let mut commands = Vec::new();
+        push_unique_command(&mut commands, self.effective_cmd.as_deref().unwrap_or(""));
+        push_unique_command(
+            &mut commands,
+            self.effective_cmd
+                .as_deref()
+                .map(crate::utils::extract_first_pipe_segment)
+                .unwrap_or(""),
+        );
+        push_unique_command(
+            &mut commands,
+            self.normalized_effective_cmd.as_deref().unwrap_or(""),
+        );
+        push_unique_command(
+            &mut commands,
+            self.normalized_effective_cmd
+                .as_deref()
+                .map(crate::utils::extract_first_pipe_segment)
+                .unwrap_or(""),
+        );
         push_unique_command(&mut commands, self.source_cmd.as_str());
         push_unique_command(
             &mut commands,
@@ -110,6 +135,27 @@ impl FilterContext {
     ) -> Self {
         self.artifact_id = Some(artifact_id.into());
         self.parent_artifact_id = parent_artifact_id;
+        self
+    }
+
+    pub fn with_effective_command(
+        mut self,
+        effective_cmd: impl Into<String>,
+        injected_profile: impl Into<String>,
+    ) -> Self {
+        let effective_cmd = effective_cmd.into();
+        let normalized_effective_cmd = normalize_source_command(&effective_cmd);
+        let injected_profile = injected_profile.into();
+
+        self.effective_cmd = Some(effective_cmd);
+        self.normalized_effective_cmd = if normalized_effective_cmd.is_empty() {
+            None
+        } else {
+            Some(normalized_effective_cmd)
+        };
+        if !injected_profile.trim().is_empty() {
+            self.injected_profile = Some(injected_profile);
+        }
         self
     }
 }
@@ -289,6 +335,24 @@ mod tests {
                 "env PGPASSWORD=secret psql -c 'select 1'",
                 "psql -c 'select 1'"
             ]
+        );
+    }
+
+    #[test]
+    fn test_matching_commands_prioritize_effective_command() {
+        let ctx = FilterContext::from_parts("git status", None, None, 0, false, false, None)
+            .with_effective_command(
+                "git status --porcelain=v1 --branch",
+                "git_status_porcelain_v1",
+            );
+
+        assert_eq!(
+            ctx.matching_commands(),
+            vec!["git status --porcelain=v1 --branch", "git status",]
+        );
+        assert_eq!(
+            ctx.injected_profile.as_deref(),
+            Some("git_status_porcelain_v1")
         );
     }
 

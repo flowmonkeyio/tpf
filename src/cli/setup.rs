@@ -69,6 +69,7 @@ Prefix ALL shell commands with `TPF_LLM_TOOL={tool} tpf`:
 - `TPF_LLM_TOOL={tool} tpf rg "pattern" src/`
 
 Your arguments are passed directly to the command — no extra shell layer, no quoting changes. Write the command exactly as you would without tpf, just add the prefix.
+If a project/user later enables execution-shaping profiles in `~/.config/tpf/config.toml`, selected direct commands may opt into machine-friendly variants while tracking still keeps the original command.
 
 ### Read-only file exploration
 

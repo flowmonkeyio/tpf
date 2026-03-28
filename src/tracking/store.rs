@@ -19,6 +19,8 @@ CREATE TABLE IF NOT EXISTS commands (
     original_cmd TEXT NOT NULL,
     base_cmd TEXT NOT NULL DEFAULT '',
     normalized_cmd TEXT NOT NULL DEFAULT '',
+    effective_cmd TEXT DEFAULT '',
+    injected_profile TEXT DEFAULT '',
     tpf_cmd TEXT NOT NULL,
     input_tokens INTEGER NOT NULL,
     output_tokens INTEGER NOT NULL,
@@ -47,6 +49,8 @@ CREATE INDEX IF NOT EXISTS idx_project ON commands(project_path);
 CREATE INDEX IF NOT EXISTS idx_llm_tool ON commands(llm_tool);
 CREATE INDEX IF NOT EXISTS idx_base_cmd ON commands(base_cmd);
 CREATE INDEX IF NOT EXISTS idx_normalized_cmd ON commands(normalized_cmd);
+CREATE INDEX IF NOT EXISTS idx_effective_cmd ON commands(effective_cmd);
+CREATE INDEX IF NOT EXISTS idx_injected_profile ON commands(injected_profile);
 CREATE INDEX IF NOT EXISTS idx_route ON commands(route);
 CREATE INDEX IF NOT EXISTS idx_session_id ON commands(session_id);
 CREATE INDEX IF NOT EXISTS idx_artifact_id ON commands(artifact_id);
@@ -478,6 +482,19 @@ impl Tracker {
             );
             conn.pragma_update(None, "user_version", 9)?;
         }
+        if version < 10 {
+            let _ =
+                conn.execute_batch("ALTER TABLE commands ADD COLUMN effective_cmd TEXT DEFAULT ''");
+            let _ = conn
+                .execute_batch("ALTER TABLE commands ADD COLUMN injected_profile TEXT DEFAULT ''");
+            let _ = conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_effective_cmd ON commands(effective_cmd)",
+            );
+            let _ = conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_injected_profile ON commands(injected_profile)",
+            );
+            conn.pragma_update(None, "user_version", 10)?;
+        }
 
         Ok(Self {
             conn,
@@ -552,14 +569,18 @@ impl Tracker {
         } else {
             context.normalized_cmd.clone()
         };
+        let effective_cmd = context.effective_cmd.as_deref().unwrap_or("");
+        let injected_profile = context.injected_profile.as_deref().unwrap_or("");
         self.conn.execute(
-            "INSERT INTO commands (timestamp, original_cmd, base_cmd, normalized_cmd, tpf_cmd, input_tokens, output_tokens, saved_tokens, savings_pct, exec_time_ms, exit_code, route, content_kind, session_id, artifact_id, parent_artifact_id, read_path, read_offset, read_limit, read_mode, content_hash, project_path, llm_tool, llm_model, filter_type, pipeline_pattern)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
+            "INSERT INTO commands (timestamp, original_cmd, base_cmd, normalized_cmd, effective_cmd, injected_profile, tpf_cmd, input_tokens, output_tokens, saved_tokens, savings_pct, exec_time_ms, exit_code, route, content_kind, session_id, artifact_id, parent_artifact_id, read_path, read_offset, read_limit, read_mode, content_hash, project_path, llm_tool, llm_model, filter_type, pipeline_pattern)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
             params![
                 timestamp,
                 original_cmd,
                 base_cmd,
                 normalized_cmd,
+                effective_cmd,
+                injected_profile,
                 tpf_cmd,
                 input_tokens as i64,
                 output_tokens as i64,
