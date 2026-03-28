@@ -641,6 +641,9 @@ name = "descriptive-kebab-case-name"
 description = "What this filter does and why"
 match_command = "^regex_matching_the_specific_command"
 {match_project_line}
+# match_flags = ["--porcelain"]          # optional: require these flags
+# exclude_flags = ["--oneline"]          # optional: skip when these flags are present
+# passthrough_args = ["--raw"]           # optional: bypass recipe filtering for exact args/flags
 
 [recipes.filter]
 strip_ansi = true
@@ -653,6 +656,15 @@ replace = [                              # regex substitution WITHIN each line
 remove_blank_lines = true
 max_lines = 50
 lines_from = "tail"   # "head" (default), "tail", or "both"
+# json_extract = ["message", "meta.status"]   # optional structured extraction
+# json_schema = true                           # optional schema-only output
+# stats_extract = "diff"                       # optional summary stats
+
+# [recipes.on_success]                         # optional exit-code branch
+# keep_lines = ["^test result", "^ok\\b"]
+
+# [recipes.on_failure]                         # optional exit-code branch
+# keep_lines = ["^error", "^FAIL", "^FAILED", "panic"]
 ```
 
 Technical notes on the TOML format:
@@ -664,7 +676,7 @@ Technical notes on the TOML format:
   - `"head"` (default): keep first N lines — good for build output, test results
   - `"tail"`: keep last N lines — good for streaming logs (docker logs, server logs)
   - `"both"`: keep first N/2 + last N/2 lines — good for seeing both header and recent output
-- Pipeline order: strip_ansi → remove_lines → keep_lines → replace → remove_blank_lines → max_lines+lines_from
+- Pipeline order: strip_ansi → remove_lines → keep_lines → replace → structured transforms (stats/json) → remove_blank_lines → max_lines+lines_from
 - If output becomes empty after filtering, TPF shows "[N lines filtered by recipe 'name']"
 
 Target 50-80% token savings. Be aggressive on noise. Never filter: errors, warnings, status changes, failure messages."#,

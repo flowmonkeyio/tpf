@@ -1,14 +1,17 @@
 //! TOML recipe engine — user-defined filters loaded from `~/.config/tpf/recipes/*.toml`.
 //!
-//! Recipes are matched by command regex and optional project scope. The 7-step filter
+//! Recipes are matched by command regex and optional project scope. The filter
 //! pipeline runs in order: strip_ansi → remove_lines → keep_lines → replace →
-//! remove_blank_lines → max_lines → on_empty. On any error, raw output is returned unchanged.
+//! structured transforms (stats/json) → remove_blank_lines → max_lines → on_empty.
+//! On any error, raw output is returned unchanged.
 
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde::Deserialize;
+use serde_json::{Map, Value};
 use std::path::PathBuf;
 
+use crate::filter::context::FilterContext;
 use crate::utils::strip_ansi;
 
 const SCHEMA_VERSION: u32 = 1;
@@ -29,7 +32,16 @@ struct RawRecipe {
     match_project: Option<String>,
     #[serde(default)]
     disabled: bool,
-    filter: RawFilter,
+    #[serde(default)]
+    match_flags: Vec<String>,
+    #[serde(default)]
+    exclude_flags: Vec<String>,
+    #[serde(default)]
+    passthrough_args: Vec<String>,
+    #[serde(default)]
+    filter: Option<RawFilter>,
+    on_success: Option<RawFilter>,
+    on_failure: Option<RawFilter>,
 }
 
 #[derive(Deserialize)]
@@ -57,6 +69,13 @@ struct RawFilter {
     on_empty: Option<String>,
     /// Custom truncation message template. Variables: {total_lines}, {shown_lines}.
     truncation_hint: Option<String>,
+    #[serde(default)]
+    json_extract: Vec<String>,
+    #[serde(default)]
+    json_schema: bool,
+    #[serde(default)]
+    ndjson_stream: bool,
+    stats_extract: Option<String>,
 }
 
 /// Which end of the output to keep when max_lines truncates.
@@ -86,12 +105,12 @@ struct Substitution {
     replacement: String,
 }
 
-pub struct Recipe {
-    pub name: String,
-    pub description: String,
-    command_re: Regex,
-    project_component: Option<String>,
-    pub is_project_scoped: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatsExtract {
+    Diff,
+}
+
+struct RecipeBranch {
     strip_ansi: bool,
     remove_line_res: Vec<Regex>,
     keep_line_res: Vec<Regex>,
@@ -101,6 +120,36 @@ pub struct Recipe {
     lines_from: LinesFrom,
     on_empty: Option<String>,
     truncation_hint: Option<String>,
+    json_extract: Vec<String>,
+    json_schema: bool,
+    ndjson_stream: bool,
+    stats_extract: Option<StatsExtract>,
+}
+
+pub struct Recipe {
+    pub name: String,
+    pub description: String,
+    command_re: Regex,
+    project_component: Option<String>,
+    pub is_project_scoped: bool,
+    match_flags: Vec<String>,
+    exclude_flags: Vec<String>,
+    passthrough_args: Vec<String>,
+    strip_ansi: bool,
+    remove_line_res: Vec<Regex>,
+    keep_line_res: Vec<Regex>,
+    substitutions: Vec<Substitution>,
+    remove_blank_lines: bool,
+    max_lines: Option<usize>,
+    lines_from: LinesFrom,
+    on_empty: Option<String>,
+    truncation_hint: Option<String>,
+    json_extract: Vec<String>,
+    json_schema: bool,
+    ndjson_stream: bool,
+    stats_extract: Option<StatsExtract>,
+    on_success: Option<RecipeBranch>,
+    on_failure: Option<RecipeBranch>,
 }
 
 pub struct RecipeBook {
@@ -109,8 +158,88 @@ pub struct RecipeBook {
     pub warnings: Vec<String>,
 }
 
+pub enum RecipeMatch<'a> {
+    Apply(&'a Recipe),
+    Passthrough(&'a Recipe),
+}
+
 fn recipes_dir() -> Option<PathBuf> {
     Some(dirs::home_dir()?.join(".config/tpf/recipes"))
+}
+
+fn raw_filter_variants<'a>(raw: &'a RawRecipe) -> Vec<(&'static str, &'a RawFilter)> {
+    let mut variants = Vec::new();
+    if let Some(filter) = raw.filter.as_ref() {
+        variants.push(("filter", filter));
+    }
+    if let Some(filter) = raw.on_success.as_ref() {
+        variants.push(("on_success", filter));
+    }
+    if let Some(filter) = raw.on_failure.as_ref() {
+        variants.push(("on_failure", filter));
+    }
+    variants
+}
+
+fn parse_stats_extract(raw: Option<&str>) -> Result<Option<StatsExtract>> {
+    match raw.map(|value| value.trim().to_ascii_lowercase()) {
+        None => Ok(None),
+        Some(value) if value.is_empty() => Ok(None),
+        Some(value) if value == "diff" => Ok(Some(StatsExtract::Diff)),
+        Some(value) => anyhow::bail!("unsupported stats_extract '{}'", value),
+    }
+}
+
+fn compile_filter(raw: RawFilter, recipe_name: &str) -> Result<RecipeBranch> {
+    let mut remove_line_res = Vec::new();
+    for pattern in &raw.remove_lines {
+        remove_line_res.push(Regex::new(pattern).with_context(|| {
+            format!(
+                "recipe '{}': bad remove_lines regex '{}'",
+                recipe_name, pattern
+            )
+        })?);
+    }
+
+    let mut keep_line_res = Vec::new();
+    for pattern in &raw.keep_lines {
+        keep_line_res.push(Regex::new(pattern).with_context(|| {
+            format!(
+                "recipe '{}': bad keep_lines regex '{}'",
+                recipe_name, pattern
+            )
+        })?);
+    }
+
+    let mut substitutions = Vec::new();
+    for raw_sub in &raw.replace {
+        let pattern = Regex::new(&raw_sub.pattern).with_context(|| {
+            format!(
+                "recipe '{}': bad replace regex '{}'",
+                recipe_name, raw_sub.pattern
+            )
+        })?;
+        substitutions.push(Substitution {
+            pattern,
+            replacement: raw_sub.replacement.clone(),
+        });
+    }
+
+    Ok(RecipeBranch {
+        strip_ansi: raw.strip_ansi,
+        remove_line_res,
+        keep_line_res,
+        substitutions,
+        remove_blank_lines: raw.remove_blank_lines,
+        max_lines: raw.max_lines,
+        lines_from: LinesFrom::parse(raw.lines_from.as_deref()),
+        on_empty: raw.on_empty,
+        truncation_hint: raw.truncation_hint,
+        json_extract: raw.json_extract,
+        json_schema: raw.json_schema,
+        ndjson_stream: raw.ndjson_stream,
+        stats_extract: parse_stats_extract(raw.stats_extract.as_deref())?,
+    })
 }
 
 /// Read recipe TOML from stdin, validate all regex patterns, write to recipes dir.
@@ -158,17 +287,36 @@ pub fn install_from_stdin(project: Option<String>, filename: Option<String>) -> 
                 raw.name, raw.match_command
             )
         })?;
-        for p in &raw.filter.remove_lines {
-            Regex::new(p)
-                .with_context(|| format!("Bad remove_lines regex in '{}': {}", raw.name, p))?;
+        if raw_filter_variants(raw).is_empty() {
+            anyhow::bail!(
+                "Recipe '{}' must define [recipes.filter], [recipes.on_success], or [recipes.on_failure]",
+                raw.name
+            );
         }
-        for p in &raw.filter.keep_lines {
-            Regex::new(p)
-                .with_context(|| format!("Bad keep_lines regex in '{}': {}", raw.name, p))?;
-        }
-        for sub in &raw.filter.replace {
-            Regex::new(&sub.pattern)
-                .with_context(|| format!("Bad replace regex in '{}': {}", raw.name, sub.pattern))?;
+        for (variant, filter) in raw_filter_variants(raw) {
+            for p in &filter.remove_lines {
+                Regex::new(p).with_context(|| {
+                    format!(
+                        "Bad {}.remove_lines regex in '{}': {}",
+                        variant, raw.name, p
+                    )
+                })?;
+            }
+            for p in &filter.keep_lines {
+                Regex::new(p).with_context(|| {
+                    format!("Bad {}.keep_lines regex in '{}': {}", variant, raw.name, p)
+                })?;
+            }
+            for sub in &filter.replace {
+                Regex::new(&sub.pattern).with_context(|| {
+                    format!(
+                        "Bad {}.replace regex in '{}': {}",
+                        variant, raw.name, sub.pattern
+                    )
+                })?;
+            }
+            parse_stats_extract(filter.stats_extract.as_deref())
+                .with_context(|| format!("Bad {}.stats_extract in '{}'", variant, raw.name))?;
         }
         recipe_names.push(raw.name.clone());
     }
@@ -314,63 +462,42 @@ impl RecipeBook {
                     }
                 };
 
-                let mut remove_line_res = Vec::new();
-                let mut skip = false;
-                for pattern in &raw.filter.remove_lines {
-                    match Regex::new(pattern) {
-                        Ok(re) => remove_line_res.push(re),
-                        Err(e) => {
-                            book.warnings.push(format!(
-                                "recipe '{}': bad remove_lines regex '{}': {}",
-                                raw.name, pattern, e
-                            ));
-                            skip = true;
-                            break;
-                        }
-                    }
-                }
-                if skip {
+                if raw_filter_variants(&raw).is_empty() {
+                    book.warnings.push(format!(
+                        "recipe '{}': missing filter configuration (expected filter, on_success, or on_failure)",
+                        raw.name
+                    ));
                     continue;
                 }
 
-                let mut keep_line_res = Vec::new();
-                for pattern in &raw.filter.keep_lines {
-                    match Regex::new(pattern) {
-                        Ok(re) => keep_line_res.push(re),
-                        Err(e) => {
-                            book.warnings.push(format!(
-                                "recipe '{}': bad keep_lines regex '{}': {}",
-                                raw.name, pattern, e
-                            ));
-                            skip = true;
-                            break;
-                        }
+                let default_branch = match compile_filter(raw.filter.unwrap_or_default(), &raw.name)
+                {
+                    Ok(branch) => branch,
+                    Err(e) => {
+                        book.warnings.push(e.to_string());
+                        continue;
                     }
-                }
-                if skip {
-                    continue;
-                }
-
-                let mut substitutions = Vec::new();
-                for raw_sub in &raw.filter.replace {
-                    match Regex::new(&raw_sub.pattern) {
-                        Ok(re) => substitutions.push(Substitution {
-                            pattern: re,
-                            replacement: raw_sub.replacement.clone(),
-                        }),
+                };
+                let on_success = match raw.on_success {
+                    Some(filter) => match compile_filter(filter, &raw.name) {
+                        Ok(branch) => Some(branch),
                         Err(e) => {
-                            book.warnings.push(format!(
-                                "recipe '{}': bad replace regex '{}': {}",
-                                raw.name, raw_sub.pattern, e
-                            ));
-                            skip = true;
-                            break;
+                            book.warnings.push(e.to_string());
+                            continue;
                         }
-                    }
-                }
-                if skip {
-                    continue;
-                }
+                    },
+                    None => None,
+                };
+                let on_failure = match raw.on_failure {
+                    Some(filter) => match compile_filter(filter, &raw.name) {
+                        Ok(branch) => Some(branch),
+                        Err(e) => {
+                            book.warnings.push(e.to_string());
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
 
                 let is_project_scoped = raw.match_project.is_some();
                 let recipe = Recipe {
@@ -379,15 +506,24 @@ impl RecipeBook {
                     command_re,
                     project_component: raw.match_project,
                     is_project_scoped,
-                    strip_ansi: raw.filter.strip_ansi,
-                    remove_line_res,
-                    keep_line_res,
-                    substitutions,
-                    remove_blank_lines: raw.filter.remove_blank_lines,
-                    max_lines: raw.filter.max_lines,
-                    lines_from: LinesFrom::parse(raw.filter.lines_from.as_deref()),
-                    on_empty: raw.filter.on_empty,
-                    truncation_hint: raw.filter.truncation_hint,
+                    match_flags: raw.match_flags,
+                    exclude_flags: raw.exclude_flags,
+                    passthrough_args: raw.passthrough_args,
+                    strip_ansi: default_branch.strip_ansi,
+                    remove_line_res: default_branch.remove_line_res,
+                    keep_line_res: default_branch.keep_line_res,
+                    substitutions: default_branch.substitutions,
+                    remove_blank_lines: default_branch.remove_blank_lines,
+                    max_lines: default_branch.max_lines,
+                    lines_from: default_branch.lines_from,
+                    on_empty: default_branch.on_empty,
+                    truncation_hint: default_branch.truncation_hint,
+                    json_extract: default_branch.json_extract,
+                    json_schema: default_branch.json_schema,
+                    ndjson_stream: default_branch.ndjson_stream,
+                    stats_extract: default_branch.stats_extract,
+                    on_success,
+                    on_failure,
                 };
 
                 if is_project_scoped {
@@ -401,17 +537,36 @@ impl RecipeBook {
         book
     }
 
-    /// Find first recipe matching cmd + project.
+    /// Resolve the first matching recipe for cmd + project, including passthrough directives.
     /// Checks project_scoped first, then global.
-    pub fn find(&self, cmd: &str, project: &str) -> Option<&Recipe> {
+    pub fn resolve(&self, cmd: &str, project: &str) -> Option<RecipeMatch<'_>> {
         for recipe in &self.project_scoped {
-            if recipe.command_re.is_match(cmd) && recipe.matches_project(project) {
-                return Some(recipe);
+            if recipe.matches_command(cmd, project) {
+                return Some(if recipe.should_passthrough(cmd) {
+                    RecipeMatch::Passthrough(recipe)
+                } else {
+                    RecipeMatch::Apply(recipe)
+                });
             }
         }
-        self.global
-            .iter()
-            .find(|recipe| recipe.command_re.is_match(cmd))
+        for recipe in &self.global {
+            if recipe.matches_command(cmd, project) {
+                return Some(if recipe.should_passthrough(cmd) {
+                    RecipeMatch::Passthrough(recipe)
+                } else {
+                    RecipeMatch::Apply(recipe)
+                });
+            }
+        }
+        None
+    }
+
+    /// Find first recipe matching cmd + project and ignore passthrough-only matches.
+    pub fn find(&self, cmd: &str, project: &str) -> Option<&Recipe> {
+        match self.resolve(cmd, project) {
+            Some(RecipeMatch::Apply(recipe)) => Some(recipe),
+            _ => None,
+        }
     }
 
     /// List all loaded recipes (project-scoped first, then global)
@@ -480,10 +635,34 @@ impl RecipeBook {
     }
 }
 
+struct FilterView<'a> {
+    strip_ansi: bool,
+    remove_line_res: &'a [Regex],
+    keep_line_res: &'a [Regex],
+    substitutions: &'a [Substitution],
+    remove_blank_lines: bool,
+    max_lines: Option<usize>,
+    lines_from: LinesFrom,
+    on_empty: Option<&'a str>,
+    truncation_hint: Option<&'a str>,
+    json_extract: &'a [String],
+    json_schema: bool,
+    ndjson_stream: bool,
+    stats_extract: Option<StatsExtract>,
+}
+
 impl Recipe {
     /// Apply filter pipeline. On any error: return raw output unchanged.
     pub fn apply(&self, output: &str) -> String {
-        match self.try_apply(output) {
+        self.apply_with_exit_code(output, 0)
+    }
+
+    pub fn apply_with_context(&self, output: &str, context: &FilterContext) -> String {
+        self.apply_with_exit_code(output, context.exit_code)
+    }
+
+    pub fn apply_with_exit_code(&self, output: &str, exit_code: i32) -> String {
+        match self.try_apply(output, exit_code) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("tpf: recipe '{}' filter error: {}", self.name, e);
@@ -492,41 +671,42 @@ impl Recipe {
         }
     }
 
-    fn try_apply(&self, output: &str) -> Result<String> {
+    fn try_apply(&self, output: &str, exit_code: i32) -> Result<String> {
+        let filter = self.filter_view(exit_code);
         let mut text = output.to_string();
 
         // 1. strip_ansi
-        if self.strip_ansi {
+        if filter.strip_ansi {
             text = strip_ansi(&text);
         }
 
         // 2. remove_lines — remove lines matching any pattern
-        if !self.remove_line_res.is_empty() {
+        if !filter.remove_line_res.is_empty() {
             let lines: Vec<&str> = text.lines().collect();
             let filtered: Vec<&str> = lines
                 .into_iter()
-                .filter(|line| !self.remove_line_res.iter().any(|re| re.is_match(line)))
+                .filter(|line| !filter.remove_line_res.iter().any(|re| re.is_match(line)))
                 .collect();
             text = filtered.join("\n");
         }
 
         // 3. keep_lines — keep only lines matching at least one pattern
-        if !self.keep_line_res.is_empty() {
+        if !filter.keep_line_res.is_empty() {
             let lines: Vec<&str> = text.lines().collect();
             let filtered: Vec<&str> = lines
                 .into_iter()
-                .filter(|line| self.keep_line_res.iter().any(|re| re.is_match(line)))
+                .filter(|line| filter.keep_line_res.iter().any(|re| re.is_match(line)))
                 .collect();
             text = filtered.join("\n");
         }
 
         // 4. replace — regex substitution within each line
-        if !self.substitutions.is_empty() {
+        if !filter.substitutions.is_empty() {
             let lines: Vec<String> = text
                 .lines()
                 .map(|line| {
                     let mut result = line.to_string();
-                    for sub in &self.substitutions {
+                    for sub in filter.substitutions {
                         result = sub
                             .pattern
                             .replace_all(&result, sub.replacement.as_str())
@@ -538,8 +718,18 @@ impl Recipe {
             text = lines.join("\n");
         }
 
-        // 5. remove_blank_lines — collapse consecutive blank lines
-        if self.remove_blank_lines {
+        // 5. structured transforms — stats and JSON-aware extraction
+        if let Some(extractor) = filter.stats_extract {
+            text = apply_stats_extract(&text, extractor);
+        }
+        if !filter.json_extract.is_empty() {
+            text = apply_json_extract(&text, filter.json_extract, filter.ndjson_stream)?;
+        } else if filter.json_schema {
+            text = apply_json_schema(&text, filter.ndjson_stream)?;
+        }
+
+        // 6. remove_blank_lines — collapse consecutive blank lines
+        if filter.remove_blank_lines {
             let lines: Vec<&str> = text.lines().collect();
             let mut result = Vec::new();
             let mut prev_blank = false;
@@ -557,13 +747,13 @@ impl Recipe {
             text = result.join("\n");
         }
 
-        // 6. max_lines + lines_from — truncate with count note
-        if let Some(max) = self.max_lines {
+        // 7. max_lines + lines_from — truncate with count note
+        if let Some(max) = filter.max_lines {
             let lines: Vec<&str> = text.lines().collect();
             let total = lines.len();
             if total > max {
                 let hint = |shown: usize| {
-                    if let Some(ref tpl) = self.truncation_hint {
+                    if let Some(tpl) = filter.truncation_hint {
                         format!(
                             "[{}]",
                             tpl.replace("{total_lines}", &total.to_string())
@@ -573,13 +763,13 @@ impl Recipe {
                         format!("[{} total lines, showing first {}]", total, shown)
                     }
                 };
-                text = match self.lines_from {
+                text = match filter.lines_from {
                     LinesFrom::Head => {
                         format!("{}\n{}", lines[..max].join("\n"), hint(max))
                     }
                     LinesFrom::Tail => {
                         let start = total - max;
-                        let tag = if self.truncation_hint.is_some() {
+                        let tag = if filter.truncation_hint.is_some() {
                             hint(max)
                         } else {
                             format!("[{} total lines, showing last {}]", total, max)
@@ -593,7 +783,7 @@ impl Recipe {
                         if tail_start <= head_count {
                             text
                         } else {
-                            let tag = if self.truncation_hint.is_some() {
+                            let tag = if filter.truncation_hint.is_some() {
                                 hint(head_count + half)
                             } else {
                                 format!(
@@ -613,15 +803,101 @@ impl Recipe {
             }
         }
 
-        // 7. on_empty — if result is empty, use this message
+        // 8. on_empty — if result is empty, use this message
         if text.trim().is_empty() {
             let total_lines = output.lines().count();
-            text = self.on_empty.clone().unwrap_or_else(|| {
+            text = filter.on_empty.map(ToOwned::to_owned).unwrap_or_else(|| {
                 format!("[{} lines filtered by recipe '{}']", total_lines, self.name)
             });
         }
 
         Ok(text)
+    }
+
+    fn filter_view(&self, exit_code: i32) -> FilterView<'_> {
+        if exit_code == 0 {
+            if let Some(branch) = self.on_success.as_ref() {
+                return branch.view();
+            }
+        } else if let Some(branch) = self.on_failure.as_ref() {
+            return branch.view();
+        }
+
+        FilterView {
+            strip_ansi: self.strip_ansi,
+            remove_line_res: &self.remove_line_res,
+            keep_line_res: &self.keep_line_res,
+            substitutions: &self.substitutions,
+            remove_blank_lines: self.remove_blank_lines,
+            max_lines: self.max_lines,
+            lines_from: self.lines_from,
+            on_empty: self.on_empty.as_deref(),
+            truncation_hint: self.truncation_hint.as_deref(),
+            json_extract: &self.json_extract,
+            json_schema: self.json_schema,
+            ndjson_stream: self.ndjson_stream,
+            stats_extract: self.stats_extract,
+        }
+    }
+
+    pub fn filter_type(&self, exit_code: i32) -> String {
+        match self.branch_label(exit_code) {
+            "default" => format!("recipe:{}", self.name),
+            branch => format!("recipe:{}:{}", self.name, branch),
+        }
+    }
+
+    pub fn branch_label(&self, exit_code: i32) -> &'static str {
+        if exit_code == 0 && self.on_success.is_some() {
+            "success"
+        } else if exit_code != 0 && self.on_failure.is_some() {
+            "failure"
+        } else {
+            "default"
+        }
+    }
+
+    fn matches_command(&self, cmd: &str, project_path: &str) -> bool {
+        self.command_re.is_match(cmd)
+            && self.matches_project(project_path)
+            && self.matches_flags(cmd)
+            && !self.excludes_flags(cmd)
+    }
+
+    fn matches_flags(&self, cmd: &str) -> bool {
+        if self.match_flags.is_empty() {
+            return true;
+        }
+        let flags = command_flags(cmd);
+        self.match_flags
+            .iter()
+            .all(|flag| flags.iter().any(|candidate| candidate == flag))
+    }
+
+    fn excludes_flags(&self, cmd: &str) -> bool {
+        if self.exclude_flags.is_empty() {
+            return false;
+        }
+        let flags = command_flags(cmd);
+        self.exclude_flags
+            .iter()
+            .any(|flag| flags.iter().any(|candidate| candidate == flag))
+    }
+
+    fn should_passthrough(&self, cmd: &str) -> bool {
+        if self.passthrough_args.is_empty() {
+            return false;
+        }
+        let tokens = command_tokens(cmd);
+        self.passthrough_args.iter().any(|arg| {
+            tokens.iter().any(|token| {
+                token == arg
+                    || token
+                        .strip_prefix(arg.as_str())
+                        .map(|suffix| suffix.starts_with('='))
+                        .unwrap_or(false)
+            })
+        })
     }
 
     /// Check if project path matches this recipe's project constraint.
@@ -641,6 +917,255 @@ impl Recipe {
 
     pub fn project_scope(&self) -> Option<&str> {
         self.project_component.as_deref()
+    }
+}
+
+impl RecipeBranch {
+    fn view(&self) -> FilterView<'_> {
+        FilterView {
+            strip_ansi: self.strip_ansi,
+            remove_line_res: &self.remove_line_res,
+            keep_line_res: &self.keep_line_res,
+            substitutions: &self.substitutions,
+            remove_blank_lines: self.remove_blank_lines,
+            max_lines: self.max_lines,
+            lines_from: self.lines_from,
+            on_empty: self.on_empty.as_deref(),
+            truncation_hint: self.truncation_hint.as_deref(),
+            json_extract: &self.json_extract,
+            json_schema: self.json_schema,
+            ndjson_stream: self.ndjson_stream,
+            stats_extract: self.stats_extract,
+        }
+    }
+}
+
+fn command_tokens(cmd: &str) -> Vec<&str> {
+    cmd.split_whitespace().collect()
+}
+
+fn command_flags(cmd: &str) -> Vec<String> {
+    let mut flags = Vec::new();
+    let mut after_double_dash = false;
+
+    for token in command_tokens(cmd) {
+        if after_double_dash {
+            continue;
+        }
+        if token == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if let Some(flag) = token.strip_prefix("--") {
+            if flag.is_empty() {
+                continue;
+            }
+            let long_flag = token
+                .split_once('=')
+                .map(|(prefix, _)| prefix.to_string())
+                .unwrap_or_else(|| token.to_string());
+            flags.push(long_flag);
+            continue;
+        }
+        if token.starts_with('-') && token.len() > 1 {
+            if token.len() > 2 && !token.starts_with("--") {
+                for short in token[1..].chars() {
+                    flags.push(format!("-{}", short));
+                }
+            } else {
+                flags.push(token.to_string());
+            }
+        }
+    }
+
+    flags
+}
+
+fn apply_stats_extract(text: &str, extractor: StatsExtract) -> String {
+    match extractor {
+        StatsExtract::Diff => extract_diff_stats(text),
+    }
+}
+
+fn extract_diff_stats(text: &str) -> String {
+    let mut files = 0usize;
+    let mut additions = 0usize;
+    let mut deletions = 0usize;
+    let mut hunks = 0usize;
+
+    for line in text.lines() {
+        if line.starts_with("diff --git ") {
+            files += 1;
+        } else if line.starts_with("@@") {
+            hunks += 1;
+        } else if line.starts_with("+++ ") || line.starts_with("--- ") {
+            continue;
+        } else if line.starts_with('+') {
+            additions += 1;
+        } else if line.starts_with('-') {
+            deletions += 1;
+        }
+    }
+
+    if files == 0 && additions == 0 && deletions == 0 && hunks == 0 {
+        return text.to_string();
+    }
+
+    let mut parts = Vec::new();
+    if files > 0 {
+        parts.push(format!("{} files changed", files));
+    }
+    parts.push(format!("+{}/-{}", additions, deletions));
+    if hunks > 0 {
+        parts.push(format!("{} hunks", hunks));
+    }
+    parts.join(", ")
+}
+
+fn apply_json_extract(text: &str, paths: &[String], ndjson_stream: bool) -> Result<String> {
+    let parsed = parse_jsonish(text, ndjson_stream)?;
+    let extracted = match parsed {
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| extract_paths(item, paths))
+                .filter(|value| !is_empty_json_value(value))
+                .collect(),
+        ),
+        value => extract_paths(&value, paths),
+    };
+    Ok(serde_json::to_string_pretty(&extracted)?)
+}
+
+fn apply_json_schema(text: &str, ndjson_stream: bool) -> Result<String> {
+    let parsed = parse_jsonish(text, ndjson_stream)?;
+    let schema = schema_for_value(&parsed);
+    Ok(serde_json::to_string_pretty(&schema)?)
+}
+
+fn parse_jsonish(text: &str, force_ndjson: bool) -> Result<Value> {
+    if force_ndjson {
+        return parse_ndjson(text);
+    }
+
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("empty JSON input");
+    }
+
+    if let Ok(value) = serde_json::from_str(trimmed) {
+        return Ok(value);
+    }
+
+    parse_ndjson(trimmed)
+}
+
+fn parse_ndjson(text: &str) -> Result<Value> {
+    let mut items = Vec::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        items.push(serde_json::from_str(line).with_context(|| "invalid NDJSON line")?);
+    }
+    if items.is_empty() {
+        anyhow::bail!("empty NDJSON input");
+    }
+    Ok(Value::Array(items))
+}
+
+fn extract_paths(value: &Value, paths: &[String]) -> Value {
+    if paths.len() == 1 {
+        return extract_path(value, &paths[0])
+            .cloned()
+            .unwrap_or(Value::Null);
+    }
+
+    let mut object = Map::new();
+    for path in paths {
+        if let Some(extracted) = extract_path(value, path).cloned() {
+            object.insert(path.clone(), extracted);
+        }
+    }
+    Value::Object(object)
+}
+
+fn extract_path<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut current = value;
+    for segment in path.split('.') {
+        if segment.is_empty() {
+            return None;
+        }
+        current = match current {
+            Value::Object(map) => map.get(segment)?,
+            Value::Array(items) => items.get(segment.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+fn schema_for_value(value: &Value) -> Value {
+    match value {
+        Value::Null => Value::String("null".to_string()),
+        Value::Bool(_) => Value::String("boolean".to_string()),
+        Value::Number(_) => Value::String("number".to_string()),
+        Value::String(_) => Value::String("string".to_string()),
+        Value::Array(items) => {
+            if items.is_empty() {
+                Value::Array(vec![Value::String("unknown".to_string())])
+            } else {
+                let merged = items
+                    .iter()
+                    .map(schema_for_value)
+                    .reduce(merge_schema_values)
+                    .unwrap_or_else(|| Value::String("unknown".to_string()));
+                Value::Array(vec![merged])
+            }
+        }
+        Value::Object(map) => {
+            let mut schema = Map::new();
+            for (key, value) in map {
+                schema.insert(key.clone(), schema_for_value(value));
+            }
+            Value::Object(schema)
+        }
+    }
+}
+
+fn merge_schema_values(left: Value, right: Value) -> Value {
+    match (left, right) {
+        (Value::Object(mut left), Value::Object(right)) => {
+            for (key, value) in right {
+                match left.remove(&key) {
+                    Some(existing) => {
+                        left.insert(key, merge_schema_values(existing, value));
+                    }
+                    None => {
+                        left.insert(key, value);
+                    }
+                }
+            }
+            Value::Object(left)
+        }
+        (Value::Array(mut left), Value::Array(right)) => {
+            if left.is_empty() {
+                return Value::Array(right);
+            }
+            if right.is_empty() {
+                return Value::Array(left);
+            }
+            let merged = merge_schema_values(left.remove(0), right.into_iter().next().unwrap());
+            Value::Array(vec![merged])
+        }
+        (left, right) if left == right => left,
+        (left, right) => Value::Array(vec![left, right]),
+    }
+}
+
+fn is_empty_json_value(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Object(map) => map.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        _ => false,
     }
 }
 
@@ -664,6 +1189,9 @@ mod tests {
             command_re: Regex::new(match_cmd).expect("valid test regex"),
             project_component: match_proj.map(|s| s.to_string()),
             is_project_scoped: match_proj.is_some(),
+            match_flags: Vec::new(),
+            exclude_flags: Vec::new(),
+            passthrough_args: Vec::new(),
             strip_ansi: strip,
             remove_line_res: remove
                 .iter()
@@ -679,6 +1207,12 @@ mod tests {
             lines_from: LinesFrom::Head,
             on_empty: None,
             truncation_hint: None,
+            json_extract: Vec::new(),
+            json_schema: false,
+            ndjson_stream: false,
+            stats_extract: None,
+            on_success: None,
+            on_failure: None,
         }
     }
 
@@ -979,7 +1513,15 @@ max_lines = 20
             recipe_file.recipes[0].match_project,
             Some("my-project".to_string())
         );
-        assert_eq!(recipe_file.recipes[0].filter.remove_lines.len(), 3);
+        assert_eq!(
+            recipe_file.recipes[0]
+                .filter
+                .as_ref()
+                .expect("filter should exist")
+                .remove_lines
+                .len(),
+            3
+        );
         assert_eq!(recipe_file.recipes[1].name, "docker-ps");
     }
 
@@ -1125,9 +1667,33 @@ replace = [
 remove_blank_lines = true
 "#;
         let recipe_file: RecipeFile = toml::from_str(content).expect("parse TOML");
-        assert_eq!(recipe_file.recipes[0].filter.replace.len(), 2);
-        assert_eq!(recipe_file.recipes[0].filter.replace[0].replacement, "");
-        assert_eq!(recipe_file.recipes[0].filter.replace[1].replacement, "$1");
+        assert_eq!(
+            recipe_file.recipes[0]
+                .filter
+                .as_ref()
+                .expect("filter should exist")
+                .replace
+                .len(),
+            2
+        );
+        assert_eq!(
+            recipe_file.recipes[0]
+                .filter
+                .as_ref()
+                .expect("filter should exist")
+                .replace[0]
+                .replacement,
+            ""
+        );
+        assert_eq!(
+            recipe_file.recipes[0]
+                .filter
+                .as_ref()
+                .expect("filter should exist")
+                .replace[1]
+                .replacement,
+            "$1"
+        );
     }
 
     #[test]
@@ -1203,9 +1769,21 @@ max_lines = 100
 lines_from = "tail"
 "#;
         let recipe_file: RecipeFile = toml::from_str(content).expect("parse TOML");
-        assert_eq!(recipe_file.recipes[0].filter.max_lines, Some(100));
         assert_eq!(
-            recipe_file.recipes[0].filter.lines_from.as_deref(),
+            recipe_file.recipes[0]
+                .filter
+                .as_ref()
+                .expect("filter should exist")
+                .max_lines,
+            Some(100)
+        );
+        assert_eq!(
+            recipe_file.recipes[0]
+                .filter
+                .as_ref()
+                .expect("filter should exist")
+                .lines_from
+                .as_deref(),
             Some("tail")
         );
     }
@@ -1224,7 +1802,14 @@ match_command = ".*"
 max_lines = 50
 "#;
         let recipe_file: RecipeFile = toml::from_str(content).expect("parse TOML");
-        assert_eq!(recipe_file.recipes[0].filter.lines_from, None);
+        assert_eq!(
+            recipe_file.recipes[0]
+                .filter
+                .as_ref()
+                .expect("filter should exist")
+                .lines_from,
+            None
+        );
     }
 
     #[test]
@@ -1257,5 +1842,138 @@ max_lines = 50
             "JSON replace savings too low: {:.1}% (expected >= 50%)",
             savings
         );
+    }
+
+    #[test]
+    fn test_apply_with_exit_code_uses_failure_branch() {
+        let mut recipe = make_recipe(
+            "branching",
+            "^cargo test",
+            None,
+            false,
+            &[],
+            &[],
+            false,
+            None,
+        );
+        recipe.on_failure = Some(
+            compile_filter(
+                RawFilter {
+                    keep_lines: vec!["error".to_string(), "failed".to_string()],
+                    ..RawFilter::default()
+                },
+                "branching",
+            )
+            .expect("compile failure branch"),
+        );
+
+        let output = recipe.apply_with_exit_code("ok line\nerror: boom\nfailed test foo", 1);
+        assert!(!output.contains("ok line"));
+        assert!(output.contains("error: boom"));
+        assert!(output.contains("failed test foo"));
+        assert_eq!(recipe.filter_type(1), "recipe:branching:failure");
+    }
+
+    #[test]
+    fn test_resolve_honors_match_flags_and_passthrough_args() {
+        let mut recipe = make_recipe(
+            "git-status",
+            "^git status",
+            None,
+            false,
+            &[],
+            &[],
+            false,
+            None,
+        );
+        recipe.match_flags = vec!["--porcelain".to_string()];
+        recipe.passthrough_args = vec!["--raw".to_string()];
+        let book = RecipeBook {
+            project_scoped: Vec::new(),
+            global: vec![recipe],
+            warnings: Vec::new(),
+        };
+
+        assert!(matches!(
+            book.resolve("git status --porcelain", "/any"),
+            Some(RecipeMatch::Apply(_))
+        ));
+        assert!(matches!(
+            book.resolve("git status --porcelain --raw", "/any"),
+            Some(RecipeMatch::Passthrough(_))
+        ));
+        assert!(book.resolve("git status", "/any").is_none());
+    }
+
+    #[test]
+    fn test_resolve_honors_excluded_flags() {
+        let mut recipe = make_recipe("git-log", "^git log", None, false, &[], &[], false, None);
+        recipe.exclude_flags = vec!["--oneline".to_string()];
+        let book = RecipeBook {
+            project_scoped: Vec::new(),
+            global: vec![recipe],
+            warnings: Vec::new(),
+        };
+
+        assert!(matches!(
+            book.resolve("git log --stat", "/any"),
+            Some(RecipeMatch::Apply(_))
+        ));
+        assert!(book.resolve("git log --oneline", "/any").is_none());
+    }
+
+    #[test]
+    fn test_apply_json_extract_from_ndjson() {
+        let mut recipe = make_recipe("json-extract", "^jq", None, false, &[], &[], false, None);
+        recipe.json_extract = vec!["message".to_string()];
+        recipe.ndjson_stream = true;
+
+        let input = r#"{"message":"first","level":"info"}
+{"message":"second","level":"error"}"#;
+        let output = recipe.apply(input);
+
+        assert!(output.contains("\"first\""));
+        assert!(output.contains("\"second\""));
+        assert!(!output.contains("\"level\""));
+    }
+
+    #[test]
+    fn test_apply_json_schema_merges_array_objects() {
+        let mut recipe = make_recipe("json-schema", "^jq", None, false, &[], &[], false, None);
+        recipe.json_schema = true;
+
+        let input = r#"[{"message":"ok","code":200},{"message":"bad","retry":true}]"#;
+        let output = recipe.apply(input);
+
+        assert!(output.contains("\"message\": \"string\""));
+        assert!(output.contains("\"code\": \"number\""));
+        assert!(output.contains("\"retry\": \"boolean\""));
+    }
+
+    #[test]
+    fn test_apply_stats_extract_diff() {
+        let mut recipe = make_recipe(
+            "diff-stats",
+            "^git diff",
+            None,
+            false,
+            &[],
+            &[],
+            false,
+            None,
+        );
+        recipe.stats_extract = Some(StatsExtract::Diff);
+
+        let input = r#"diff --git a/src/main.rs b/src/main.rs
+@@ -1,2 +1,3 @@
+-old line
++new line
++another line
+diff --git a/src/lib.rs b/src/lib.rs
+@@ -10,1 +10,0 @@
+-removed line"#;
+        let output = recipe.apply(input);
+
+        assert_eq!(output, "2 files changed, +2/-2, 2 hunks");
     }
 }

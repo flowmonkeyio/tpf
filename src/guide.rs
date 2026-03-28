@@ -70,8 +70,8 @@ Failed commands save full raw output to disk — the path is shown in the error 
 ## Recipes
 
 Recipes are TOML filters in `~/.config/tpf/recipes/`. They match commands by regex
-and apply a 7-step pipeline: strip_ansi, remove_lines, keep_lines, replace,
-remove_blank_lines, max_lines, on_empty.
+and apply a pipeline in this order: strip_ansi, remove_lines, keep_lines, replace,
+structured transforms (stats/json), remove_blank_lines, max_lines, on_empty.
 
 ```
 tpf recipes              # list active recipes

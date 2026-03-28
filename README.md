@@ -242,9 +242,19 @@ Recipe pipeline (always in this order):
 2. `remove_lines` — drop lines matching any regex
 3. `keep_lines` — keep only lines matching at least one regex
 4. `replace` — regex substitution within each line
-5. `remove_blank_lines` — collapse consecutive blank lines
-6. `max_lines` — truncate (head/tail/both via `lines_from`)
-7. `on_empty` — fallback message if result is empty
+5. `json_extract` / `json_schema` / `stats_extract` — optional structured transforms
+6. `remove_blank_lines` — collapse consecutive blank lines
+7. `max_lines` — truncate (head/tail/both via `lines_from`)
+8. `on_empty` — fallback message if result is empty
+
+Useful Phase 2 recipe fields:
+- `match_flags` — require flags like `["--porcelain"]` before the recipe matches.
+- `exclude_flags` — skip the recipe when a flag like `--oneline` is present.
+- `passthrough_args` — disable recipe filtering for specific args or flags such as `["--raw"]`.
+- `[recipes.on_success]` / `[recipes.on_failure]` — choose a different filter pipeline by exit code.
+- `json_extract = ["field.path"]` — pull specific JSON or NDJSON fields.
+- `json_schema = true` — keep keys and value types instead of full JSON payloads.
+- `stats_extract = "diff"` — reduce a unified diff to file/addition/deletion stats.
 
 Project-scoped recipes use `match_project`:
 ```toml
@@ -439,7 +449,7 @@ src/
   registry.rs   RegexSet command classification + stub filters + rewrite logic
   rewrite.rs    tpf rewrite entry point (hook adapter protocol)
   tracking.rs   SQLite: record, query, aggregate, pipeline patterns
-  recipes.rs    TOML recipe engine: load, match, 7-step filter pipeline
+  recipes.rs    TOML recipe engine: load, match, branching + structured filter pipeline
   gain.rs       Analytics dashboard (terminal tables + JSON export)
   analyze.rs    Opportunity detection + AI recipe generation via Claude
   learn.rs      Raw I/O capture to files for analysis

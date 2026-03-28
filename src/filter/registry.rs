@@ -8,7 +8,7 @@ use regex::{Regex, RegexSet};
 
 use super::context::FilterContext;
 use super::generic;
-use super::recipes::RecipeBook;
+use super::recipes::{RecipeBook, RecipeMatch};
 use crate::utils::strip_ansi;
 
 lazy_static! {
@@ -82,9 +82,19 @@ pub fn filter_output(
 ) -> (String, String) {
     // 1. Check recipes (more specific, learned knowledge)
     for cmd in context.matching_commands() {
-        if let Some(recipe) = recipes.find(cmd, &context.project_path) {
-            let filtered = recipe.apply(output);
-            return (filtered, format!("recipe:{}", recipe.name));
+        if let Some(recipe_match) = recipes.resolve(cmd, &context.project_path) {
+            match recipe_match {
+                RecipeMatch::Apply(recipe) => {
+                    let filtered = recipe.apply_with_context(output, context);
+                    return (filtered, recipe.filter_type(context.exit_code));
+                }
+                RecipeMatch::Passthrough(recipe) => {
+                    return (
+                        strip_ansi(output),
+                        format!("recipe:{}:passthrough", recipe.name),
+                    );
+                }
+            }
         }
     }
 
