@@ -9,11 +9,16 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { randomUUID } from 'crypto';
 import { statSync } from 'fs';
-import { execFileSync, execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 
 const TPF_PATH = process.env.TPF_PATH
   || (() => {
-    try { return execSync('which tpf 2>/dev/null').toString().trim(); } catch {}
+    try {
+      return execFileSync('which', ['tpf'], {
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+    } catch {}
     const home = process.env.HOME || '';
     try { if (statSync(`${home}/.cargo/bin/tpf`).isFile()) return `${home}/.cargo/bin/tpf`; } catch {}
     return 'tpf';

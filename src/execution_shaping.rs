@@ -7,6 +7,7 @@
 use crate::config::ExecutionShapingConfig;
 
 pub const GIT_STATUS_PORCELAIN_V1: &str = "git_status_porcelain_v1";
+const KNOWN_PROFILES: &[&str] = &[GIT_STATUS_PORCELAIN_V1];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandShape {
@@ -39,7 +40,7 @@ pub fn shape_external_command(
         return original;
     }
 
-    for profile in config.canonical_profiles() {
+    for profile in config.active_profiles() {
         let shaped = match profile.as_str() {
             GIT_STATUS_PORCELAIN_V1 => apply_git_status_porcelain_v1(cmd_name, args),
             _ => None,
@@ -50,6 +51,10 @@ pub fn shape_external_command(
     }
 
     original
+}
+
+pub fn is_known_profile(name: &str) -> bool {
+    KNOWN_PROFILES.contains(&name)
 }
 
 fn apply_git_status_porcelain_v1(cmd_name: &str, args: &[String]) -> Option<CommandShape> {

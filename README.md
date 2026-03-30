@@ -143,6 +143,7 @@ Today the built-in profile is:
 - `git_status_porcelain_v1` — exact `git status` becomes `git status --porcelain=v1 --branch`
 
 This only applies to direct external commands such as `tpf git status`. It does not rewrite `tpf exec`, `tpf filter`, `tpf read`, or `TPF_PIPE` flows. Tracking keeps `original_cmd` unchanged and records the shaped `effective_cmd` plus `injected_profile`.
+If you typo a profile name, `tpf recipes --validate` and verbose command runs will warn that the unknown profile is being ignored.
 
 ## How It Works
 

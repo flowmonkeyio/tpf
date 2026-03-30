@@ -108,7 +108,10 @@ enum Commands {
     },
     /// List active recipes (with --validate to check all regex patterns)
     Recipes {
-        #[arg(long, help = "Validate all recipe regex patterns")]
+        #[arg(
+            long,
+            help = "Validate recipe regex patterns and execution-shaping profile names"
+        )]
         validate: bool,
     },
     /// Install a recipe from stdin (used by AI-assisted recipe generation)
@@ -240,6 +243,16 @@ fn main() {
         Some(Commands::Recipes { validate }) => {
             let book = filter::recipes::RecipeBook::load();
             book.show(validate);
+            if validate {
+                let config = config::Config::load().unwrap_or_default();
+                let unknown_profiles = config.execution_shaping.unknown_profiles();
+                if !unknown_profiles.is_empty() {
+                    eprintln!(
+                        "tpf: execution_shaping: unknown profile(s) ignored: {}",
+                        unknown_profiles.join(", ")
+                    );
+                }
+            }
             Ok(())
         }
         Some(Commands::RecipeInstall { project, filename }) => {
@@ -404,17 +417,17 @@ fn filter_stdin(
 
         if let Ok(tracker) = tracking::Tracker::new(&db_path) {
             let tracker = tracker.with_history_days(config.tracking.history_days);
-            let _ = tracker.record_with_context(
-                &context.source_cmd,
-                &tpf_cmd,
+            let entry = tracking::RecordInput {
+                original_cmd: &context.source_cmd,
+                tpf_cmd: &tpf_cmd,
                 input_tokens,
                 output_tokens,
-                saved,
-                pct,
-                0,
-                &filter_type,
-                &context,
-            );
+                saved_tokens: saved,
+                savings_pct: pct,
+                exec_time_ms: 0,
+                filter_type: &filter_type,
+            };
+            let _ = tracker.record_with_context(&entry, &context);
         }
     }
 
@@ -601,6 +614,13 @@ fn execute_filtered(args: Vec<OsString>, verbose: bool) -> Result<()> {
     let recipe_book = filter::recipes::RecipeBook::load();
 
     if verbose {
+        let unknown_profiles = config.execution_shaping.unknown_profiles();
+        if config.execution_shaping.enabled && !unknown_profiles.is_empty() {
+            eprintln!(
+                "tpf: execution_shaping: unknown profile(s) ignored: {}",
+                unknown_profiles.join(", ")
+            );
+        }
         let classification = filter::registry::classify_command(&full_cmd);
         eprintln!(
             "tpf: command={:?} classification={:?}",

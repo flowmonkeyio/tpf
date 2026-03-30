@@ -89,6 +89,25 @@ impl ExecutionShapingConfig {
             .map(|profile| canonicalize_profile_name(profile))
             .collect()
     }
+
+    pub fn active_profiles(&self) -> Vec<String> {
+        unique_strings(
+            self.canonical_profiles()
+                .into_iter()
+                .filter(|profile| crate::execution_shaping::is_known_profile(profile))
+                .collect(),
+        )
+    }
+
+    pub fn unknown_profiles(&self) -> Vec<String> {
+        unique_strings(
+            self.canonical_profiles()
+                .into_iter()
+                .filter(|profile| !profile.is_empty())
+                .filter(|profile| !crate::execution_shaping::is_known_profile(profile))
+                .collect(),
+        )
+    }
 }
 
 impl Default for Config {
@@ -255,6 +274,16 @@ fn canonicalize_profile_name(name: &str) -> String {
     canonical.trim_matches('_').to_string()
 }
 
+fn unique_strings(values: Vec<String>) -> Vec<String> {
+    let mut unique = Vec::new();
+    for value in values {
+        if !unique.contains(&value) {
+            unique.push(value);
+        }
+    }
+    unique
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,6 +384,26 @@ profiles = ["git_status_porcelain_v1"]
                 "git_status_porcelain_v1".to_string(),
                 "git_status_porcelain_v1".to_string()
             ]
+        );
+    }
+
+    #[test]
+    fn test_execution_shaping_unknown_profiles_are_reported() {
+        let config = ExecutionShapingConfig {
+            enabled: true,
+            profiles: vec![
+                "git_status_porcelain_v1".to_string(),
+                "future-profile".to_string(),
+                "future profile".to_string(),
+            ],
+        };
+        assert_eq!(
+            config.active_profiles(),
+            vec!["git_status_porcelain_v1".to_string()]
+        );
+        assert_eq!(
+            config.unknown_profiles(),
+            vec!["future_profile".to_string()]
         );
     }
 }

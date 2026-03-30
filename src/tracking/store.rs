@@ -282,6 +282,8 @@ pub struct PatternGroup {
 pub struct CommandRecord {
     pub timestamp: String,
     pub original_cmd: String,
+    pub effective_cmd: String,
+    pub injected_profile: String,
     pub tpf_cmd: String,
     pub input_tokens: usize,
     pub output_tokens: usize,
@@ -292,6 +294,17 @@ pub struct CommandRecord {
     pub llm_model: String,
     pub filter_type: String,
     pub project_path: String,
+}
+
+pub struct RecordInput<'a> {
+    pub original_cmd: &'a str,
+    pub tpf_cmd: &'a str,
+    pub input_tokens: usize,
+    pub output_tokens: usize,
+    pub saved_tokens: usize,
+    pub savings_pct: f64,
+    pub exec_time_ms: u64,
+    pub filter_type: &'a str,
 }
 
 impl Tracker {
@@ -507,7 +520,6 @@ impl Tracker {
         self
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn record(
         &self,
         original_cmd: &str,
@@ -535,7 +547,7 @@ impl Tracker {
         context.llm_tool = llm_tool.to_string();
         context.llm_model = llm_model.to_string();
 
-        self.record_with_context(
+        let entry = RecordInput {
             original_cmd,
             tpf_cmd,
             input_tokens,
@@ -544,28 +556,21 @@ impl Tracker {
             savings_pct,
             exec_time_ms,
             filter_type,
-            &context,
-        )
+        };
+
+        self.record_with_context(&entry, &context)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn record_with_context(
         &self,
-        original_cmd: &str,
-        tpf_cmd: &str,
-        input_tokens: usize,
-        output_tokens: usize,
-        saved_tokens: usize,
-        savings_pct: f64,
-        exec_time_ms: u64,
-        filter_type: &str,
+        entry: &RecordInput<'_>,
         context: &crate::filter::context::FilterContext,
     ) -> Result<()> {
         let timestamp = Utc::now().to_rfc3339();
-        let base_cmd = extract_base_cmd(original_cmd);
-        let pipeline_pattern = crate::utils::extract_pipeline_pattern(original_cmd);
+        let base_cmd = extract_base_cmd(entry.original_cmd);
+        let pipeline_pattern = crate::utils::extract_pipeline_pattern(entry.original_cmd);
         let normalized_cmd = if context.normalized_cmd.is_empty() {
-            crate::filter::context::normalize_source_command(original_cmd)
+            crate::filter::context::normalize_source_command(entry.original_cmd)
         } else {
             context.normalized_cmd.clone()
         };
@@ -576,17 +581,17 @@ impl Tracker {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
             params![
                 timestamp,
-                original_cmd,
+                entry.original_cmd,
                 base_cmd,
                 normalized_cmd,
                 effective_cmd,
                 injected_profile,
-                tpf_cmd,
-                input_tokens as i64,
-                output_tokens as i64,
-                saved_tokens as i64,
-                savings_pct,
-                exec_time_ms as i64,
+                entry.tpf_cmd,
+                entry.input_tokens as i64,
+                entry.output_tokens as i64,
+                entry.saved_tokens as i64,
+                entry.savings_pct,
+                entry.exec_time_ms as i64,
                 context.exit_code,
                 &context.route,
                 &context.content_kind,
@@ -601,7 +606,7 @@ impl Tracker {
                 &context.project_path,
                 &context.llm_tool,
                 &context.llm_model,
-                filter_type,
+                entry.filter_type,
                 pipeline_pattern,
             ],
         ).context("Failed to insert command record")?;
@@ -681,7 +686,7 @@ impl Tracker {
         sql_params.push(&limit_val);
 
         let query = format!(
-            "SELECT timestamp, original_cmd, tpf_cmd, input_tokens, output_tokens, saved_tokens, savings_pct, exec_time_ms, llm_tool, llm_model, filter_type, project_path
+            "SELECT timestamp, original_cmd, effective_cmd, injected_profile, tpf_cmd, input_tokens, output_tokens, saved_tokens, savings_pct, exec_time_ms, llm_tool, llm_model, filter_type, project_path
              FROM commands{} ORDER BY timestamp DESC LIMIT ?{}",
             where_clause,
             sql_params.len()
@@ -693,16 +698,18 @@ impl Tracker {
                 Ok(CommandRecord {
                     timestamp: row.get(0)?,
                     original_cmd: row.get(1)?,
-                    tpf_cmd: row.get(2)?,
-                    input_tokens: row.get::<_, i64>(3)? as usize,
-                    output_tokens: row.get::<_, i64>(4)? as usize,
-                    saved_tokens: row.get::<_, i64>(5)? as usize,
-                    savings_pct: row.get(6)?,
-                    exec_time_ms: row.get::<_, i64>(7)? as u64,
-                    llm_tool: row.get(8)?,
-                    llm_model: row.get(9)?,
-                    filter_type: row.get(10)?,
-                    project_path: row.get(11)?,
+                    effective_cmd: row.get(2)?,
+                    injected_profile: row.get(3)?,
+                    tpf_cmd: row.get(4)?,
+                    input_tokens: row.get::<_, i64>(5)? as usize,
+                    output_tokens: row.get::<_, i64>(6)? as usize,
+                    saved_tokens: row.get::<_, i64>(7)? as usize,
+                    savings_pct: row.get(8)?,
+                    exec_time_ms: row.get::<_, i64>(9)? as u64,
+                    llm_tool: row.get(10)?,
+                    llm_model: row.get(11)?,
+                    filter_type: row.get(12)?,
+                    project_path: row.get(13)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1218,17 +1225,17 @@ impl TimedExecution {
         // Silently ignore tracking errors
         if let Ok(tracker) = Tracker::new(db_path) {
             let tracker = tracker.with_history_days(history_days);
-            let _ = tracker.record_with_context(
-                &context.source_cmd,
+            let entry = RecordInput {
+                original_cmd: &context.source_cmd,
                 tpf_cmd,
                 input_tokens,
                 output_tokens,
                 saved_tokens,
                 savings_pct,
-                elapsed_ms,
+                exec_time_ms: elapsed_ms,
                 filter_type,
-                context,
-            );
+            };
+            let _ = tracker.record_with_context(&entry, context);
         }
     }
 }
@@ -1304,6 +1311,8 @@ mod tests {
             .expect("should get recent");
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].original_cmd, "git status");
+        assert!(recent[0].effective_cmd.is_empty());
+        assert!(recent[0].injected_profile.is_empty());
         assert_eq!(recent[0].saved_tokens, 40);
         assert_eq!(recent[0].project_path, "/tmp/project-a");
         std::fs::remove_file(&db_path).ok();
@@ -1671,14 +1680,16 @@ mod tests {
 
         tracker
             .record_with_context(
-                &context.source_cmd,
-                "tpf filter --source-cmd 'cargo test'",
-                100,
-                40,
-                60,
-                60.0,
-                15,
-                "recipe:test-summary",
+                &RecordInput {
+                    original_cmd: &context.source_cmd,
+                    tpf_cmd: "tpf filter --source-cmd 'cargo test'",
+                    input_tokens: 100,
+                    output_tokens: 40,
+                    saved_tokens: 60,
+                    savings_pct: 60.0,
+                    exec_time_ms: 15,
+                    filter_type: "recipe:test-summary",
+                },
                 &context,
             )
             .expect("should record with context");
@@ -1725,14 +1736,16 @@ mod tests {
 
         tracker
             .record_with_context(
-                &context.source_cmd,
-                "tpf read /tmp/demo.md --offset 5 --limit 20",
-                80,
-                40,
-                40,
-                50.0,
-                12,
-                "recipe:read-doc",
+                &RecordInput {
+                    original_cmd: &context.source_cmd,
+                    tpf_cmd: "tpf read /tmp/demo.md --offset 5 --limit 20",
+                    input_tokens: 80,
+                    output_tokens: 40,
+                    saved_tokens: 40,
+                    savings_pct: 50.0,
+                    exec_time_ms: 12,
+                    filter_type: "recipe:read-doc",
+                },
                 &context,
             )
             .expect("should record read metadata");
