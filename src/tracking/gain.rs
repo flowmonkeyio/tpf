@@ -40,7 +40,7 @@ fn colored_bar(pct: f64, width: usize) -> String {
     format!("[{}{}]", colored_filled, empty_str.dimmed())
 }
 
-fn colorize_pct(pct: f64) -> ColoredString {
+pub(crate) fn colorize_pct(pct: f64) -> ColoredString {
     let s = format!("{:.1}%", pct);
     if pct >= 70.0 {
         s.green()
@@ -51,7 +51,7 @@ fn colorize_pct(pct: f64) -> ColoredString {
     }
 }
 
-fn format_number(n: usize) -> String {
+pub(crate) fn format_number(n: usize) -> String {
     if n >= 1_000_000 {
         format!("{:.1}M", n as f64 / 1_000_000.0)
     } else if n >= 10_000 {

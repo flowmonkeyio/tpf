@@ -250,6 +250,14 @@ pub struct SavingsOpportunity {
 }
 
 #[derive(Debug)]
+pub struct WindowSummary {
+    pub count: usize,
+    pub input_tokens: usize,
+    pub saved_tokens: usize,
+    pub savings_pct: f64,
+}
+
+#[derive(Debug)]
 pub struct GainSummary {
     pub total_commands: usize,
     pub total_input_tokens: usize,
@@ -667,7 +675,7 @@ impl Tracker {
             0.0
         };
 
-        let top_commands = self.get_by_command(filter)?;
+        let top_commands = self.get_by_command(20, filter)?;
 
         Ok(GainSummary {
             total_commands,
@@ -717,15 +725,23 @@ impl Tracker {
         Ok(records)
     }
 
-    pub fn get_by_command(&self, filter: &QueryFilter) -> Result<Vec<CommandSavings>> {
+    pub fn get_by_command(
+        &self,
+        limit: usize,
+        filter: &QueryFilter,
+    ) -> Result<Vec<CommandSavings>> {
         let (where_clause, param_vals) = filter.build_where();
+        let mut sql_params = QueryFilter::to_sql_params(&param_vals);
+        let limit_val = limit as i64;
+        sql_params.push(&limit_val);
+
         let query = format!(
             "SELECT base_cmd, COUNT(*), SUM(input_tokens), SUM(saved_tokens), CASE WHEN SUM(input_tokens) > 0 THEN SUM(saved_tokens) * 100.0 / SUM(input_tokens) ELSE 0.0 END \
              FROM commands{} \
-             GROUP BY base_cmd ORDER BY SUM(input_tokens) DESC LIMIT 20",
-            where_clause
+             GROUP BY base_cmd ORDER BY SUM(input_tokens) DESC LIMIT ?{}",
+            where_clause,
+            sql_params.len()
         );
-        let sql_params = QueryFilter::to_sql_params(&param_vals);
 
         let mut stmt = self.conn.prepare(&query)?;
         let records = stmt
@@ -1157,6 +1173,45 @@ impl Tracker {
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(records)
+    }
+
+    /// Summary for a specific time window: (count, input_tokens, saved_tokens, savings_pct)
+    pub fn get_summary_since(&self, since: &str, filter: &QueryFilter) -> Result<WindowSummary> {
+        let (base_where, mut param_vals) = filter.build_where();
+        param_vals.push(since.to_string());
+        let ts_idx = param_vals.len();
+
+        let where_clause = if base_where.is_empty() {
+            format!(" WHERE timestamp >= ?{}", ts_idx)
+        } else {
+            format!("{} AND timestamp >= ?{}", base_where, ts_idx)
+        };
+
+        let query = format!(
+            "SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(saved_tokens),0) FROM commands{}",
+            where_clause
+        );
+        let sql_params = QueryFilter::to_sql_params(&param_vals);
+
+        let (count, input, saved) = self.conn.query_row(&query, sql_params.as_slice(), |row| {
+            Ok((
+                row.get::<_, i64>(0)? as usize,
+                row.get::<_, i64>(1)? as usize,
+                row.get::<_, i64>(2)? as usize,
+            ))
+        })?;
+
+        let pct = if input > 0 {
+            (saved as f64 / input as f64) * 100.0
+        } else {
+            0.0
+        };
+        Ok(WindowSummary {
+            count,
+            input_tokens: input,
+            saved_tokens: saved,
+            savings_pct: pct,
+        })
     }
 
     pub fn get_cumulative(&self, filter: &QueryFilter) -> Result<Vec<CumulativeEntry>> {
@@ -1823,7 +1878,7 @@ mod tests {
         // Old AVG(savings_pct) would give (10+90)/2 = 50%. Wrong.
         // Volume-weighted: SUM(saved)/SUM(input) = 9010/10100 = 89.2%. Correct.
         let by_cmd = tracker
-            .get_by_command(&QueryFilter::new())
+            .get_by_command(20, &QueryFilter::new())
             .expect("should get by command");
         assert_eq!(by_cmd.len(), 1);
         let pct = by_cmd[0].avg_savings_pct;
