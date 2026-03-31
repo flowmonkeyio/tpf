@@ -41,7 +41,7 @@ tpf init --codex               # Codex only
 - Patches Gemini settings to register BeforeTool hook
 
 **Codex:**
-- Appends instructions to `~/.codex/instructions.md`
+- Appends instructions to `~/.codex/AGENTS.md`
 - Instructions tell the LLM to prefix commands with `TPF_LLM_TOOL=codex tpf`
 
 ### 3. Daily Use (transparent to the developer)
@@ -75,7 +75,7 @@ tpf gain --tool claude # Claude Code savings only
 
 **Without TPF (cargo test, 23 tests pass):**
 ```
-   Compiling tpf v0.1.0 (/Users/user/Bin/tpf)
+   Compiling tpf v0.1.0 (/path/to/tpf)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.34s
      Running unittests src/main.rs (target/debug/deps/tpf-abc123)
 
@@ -357,7 +357,7 @@ All adapters call `tpf rewrite "<cmd>"` — the Rust binary is the single source
 |------|-----------|-------------|-----------------|
 | **Claude Code** | PreToolUse (settings.json) | Yes | Bash hook, JSON in/out, auto-approve |
 | **Gemini CLI** | BeforeTool (settings.json) | Yes | Bash hook, JSON in/out |
-| **Codex CLI** | None (no pre-exec hooks) | No | Instructions injection into instructions.md |
+| **Codex CLI** | None (no pre-exec hooks) | No | Instructions injection into AGENTS.md |
 | **Any other** | None | Varies | PATH shim fallback (`tpf init --shims`) |
 
 ### `tpf rewrite` protocol
@@ -435,7 +435,7 @@ jq -n --arg cmd "$REWRITTEN" '{
 ```
 
 ### Codex CLI adapter (instructions injection)
-Append to `~/.codex/instructions.md`:
+Append to `~/.codex/AGENTS.md`:
 ```markdown
 ## TPF - Token Proxy Filter
 Always prefix shell commands with `TPF_LLM_TOOL=codex tpf` for token-optimized output.
@@ -500,7 +500,7 @@ How TPF knows which LLM tool triggered the command:
 |--------|-----------|--------|
 | `TPF_LLM_TOOL=claude` | Env var prefix in rewritten command | Claude adapter script |
 | `TPF_LLM_TOOL=gemini` | Env var prefix in rewritten command | Gemini adapter script |
-| `TPF_LLM_TOOL=codex` | Env var prefix in instructions | Codex instructions.md |
+| `TPF_LLM_TOOL=codex` | Env var prefix in instructions | Codex AGENTS.md |
 | (empty) | No env var | Direct CLI use |
 
 Read in `TimedExecution::track()` via `std::env::var("TPF_LLM_TOOL").unwrap_or_default()`.

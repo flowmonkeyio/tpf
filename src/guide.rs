@@ -3,7 +3,8 @@
 pub const AGENT_GUIDE: &str = r#"# TPF (Token Proxy Filter) — Agent Instructions
 
 TPF intercepts command output and strips noise before it reaches your context window.
-Your arguments pass through exactly — no quoting changes, no extra shell layer.
+Your arguments pass through exactly by default — no quoting changes, no extra shell layer.
+If a project explicitly enables execution-shaping profiles in `config.toml`, selected direct commands may run through machine-friendly variants instead.
 
 ## Prefix commands with tpf
 
@@ -48,8 +49,22 @@ Redirections (>, <), logical OR (||), background (&), subshells ($(), backticks)
 Pipe arbitrary text through the recipe pipeline:
 
 ```
-echo "$text" | tpf filter --cmd jest --tool claude -v
+echo "$text" | tpf filter --source-cmd "cargo test" --route prompt-compress --kind test --tool claude -v
 ```
+
+`--cmd` still works as a legacy alias, but `--source-cmd` is preferred because it
+lets tpf match recipes against the real upstream command.
+
+## Read-only file exploration
+
+Prefer `tpf read` over `sed -n`, `nl`, or `cat -n` when you want to inspect a file without editing it:
+
+```
+tpf read src/main.rs --offset 120 --limit 40 --numbered
+```
+
+Use the built-in `Read` tool only when you will immediately edit the file and need exact raw content.
+If a read returns `[detail: tpf detail art_...]`, use `tpf detail <handle>` to recover the full stored slice.
 
 ## Fallback: tpf exec
 
@@ -62,13 +77,13 @@ tpf exec 'sudo git log | head'
 ## Understanding filtered output
 
 TPF may truncate output. You'll see notes like `[882 total lines, showing first 200]`.
-Failed commands save full raw output to disk — the path is shown in the error hint.
+Failed commands save full raw output to disk, and reads/failures may also emit `[detail: tpf detail art_...]` handles for progressive disclosure.
 
 ## Recipes
 
 Recipes are TOML filters in `~/.config/tpf/recipes/`. They match commands by regex
-and apply a 7-step pipeline: strip_ansi, remove_lines, keep_lines, replace,
-remove_blank_lines, max_lines, on_empty.
+and apply a pipeline in this order: strip_ansi, remove_lines, keep_lines, replace,
+structured transforms (stats/json), remove_blank_lines, max_lines, on_empty.
 
 ```
 tpf recipes              # list active recipes

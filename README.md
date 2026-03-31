@@ -34,6 +34,8 @@ The harder problem: every project is different. A monorepo's test output looks n
 
 tpf sits between the LLM tool and the shell. It filters noise, tracks savings per command and project, and captures output for AI-assisted filter generation. The more you use it, the better it gets.
 
+By default, tpf preserves exact argv for direct commands. If you want to trade that guarantee for more structured output on selected commands, tpf also supports opt-in execution-shaping profiles in config.
+
 ### Not a hardcoded solution
 
 tpf ships with built-in filters for common commands (git, cargo, ls, find, tree), but the real power is **TOML recipes** — project-specific filters you create or let AI generate. Each project gets its own recipes, tuned to its output patterns.
@@ -86,7 +88,7 @@ A single `rg` across a large log file hits the 5MB output cap — 1.3M tokens du
 - **`rg` is the biggest win.** AI agents grep large log files and codebases constantly. Without filtering, a single `rg` across a 500K-line log dumps 5MB into context. tpf's recipe caps it to the relevant matches.
 - **`git diff` saves 92%.** Agents run diffs across many files — most of the output is unchanged context lines the LLM doesn't need.
 - **`go test` saves 72%.** Hundreds of `Compiling`/`Running` lines stripped to just pass/fail summaries.
-- **Commands without recipes still get tracked.** `sed`, `nl`, `awk` show 0% savings — they're passthrough today. Each is a recipe opportunity the AI analyzer can target.
+- **Read-heavy exploration now has a dedicated path.** Unsupported commands still get tracked, but read-only exploration should move from `sed`/`nl` to `tpf read`, which preserves exact slices and records read metadata separately.
 
 ## Install
 
@@ -119,7 +121,7 @@ tpf git log --oneline -20
 tpf summary
 
 # Top token-hungry commands
-tpf top
+tpf gain --top
 
 # Full analytics dashboard
 tpf gain
@@ -131,6 +133,23 @@ tpf guide
 `tpf init` creates hook adapters for your LLM tools and writes starter recipes to `~/.config/tpf/recipes/` covering git, test runners, and rg out of the box.
 
 That's it. No config files needed. tpf works out of the box.
+
+## Optional Execution Shaping
+
+Execution shaping is off by default. When enabled, tpf can run specific direct commands through machine-friendly variants while still tracking the original command separately.
+
+```toml
+[execution_shaping]
+enabled = true
+profiles = ["git_status_porcelain_v1"]
+```
+
+Today the built-in profile is:
+
+- `git_status_porcelain_v1` — exact `git status` becomes `git status --porcelain=v1 --branch`
+
+This only applies to direct external commands such as `tpf git status`. It does not rewrite `tpf exec`, `tpf filter`, `tpf read`, or `TPF_PIPE` flows. Tracking keeps `original_cmd` unchanged and records the shaped `effective_cmd` plus `injected_profile`.
+If you typo a profile name, `tpf recipes --validate` and verbose command runs will warn that the unknown profile is being ignored.
 
 ## How It Works
 
@@ -148,11 +167,12 @@ tpf <cmd> → execute → filter → track → output
 
 ### Filter Cascade
 
-Three levels, first match wins:
+Four levels, first match wins:
 
 1. **Recipe** (TOML filters) — user-defined, project-scoped or global
 2. **Stub filter** — built-in for common commands (git, cargo, ls, find, tree)
-3. **Passthrough** — output returned unchanged, still tracked
+3. **Generic fallback** — adaptive fallback for unsupported non-read output (errors, test summaries, sampled summaries)
+4. **Passthrough** — output returned unchanged when tpf should not compress it
 
 ### Pipeline Support
 
@@ -169,31 +189,44 @@ TPF_PIPE='grep -E "PASS|FAIL"' tpf cargo test
 
 The first command gets exact argv via `Command::new()` (no `sh -c`). The pipe part runs separately. This avoids the quoting pain that would come from wrapping everything in `sh -c '...'`.
 
-When piped, recipe filtering is skipped — the agent already shaped the output with the pipe.
+When piped, recipe filtering is skipped — the agent already shaped the output with the pipe. tpf only applies a conservative cleanup pass there, such as ANSI stripping and verbose path compaction.
 
 ### Stdin Filtering
 
 Filter arbitrary text through the recipe pipeline without running a command. Useful for LLM integrators routing prompt text or log dumps through tpf:
 
 ```sh
-echo "$prompt_text" | tpf filter --cmd jest --tool phalanx -v
+echo "$prompt_text" | tpf filter --source-cmd "jest --runInBand" --route prompt-compress --kind test --tool phalanx -v
 # stdout: filtered text
 # stderr: tpf filter: 2356 tokens in, 2148 tokens out, 208 saved (8.8%)
 ```
 
-The `--cmd` flag controls recipe matching (e.g. `--cmd jest` matches recipes with `match_command = "^jest"`). Same filter cascade as command output — no hardcoded compression, just recipes.
+Use `--source-cmd` to tell tpf what command produced the text, `--route` to label how it arrived (`stdin`, `prompt-compress`, `mcp-read`, etc.), and `--kind` when you already know the content type. `--cmd` still works as a legacy alias for `--source-cmd`.
+
+## First-Class Reads
+
+For read-only exploration from the CLI, use `tpf read` instead of `sed -n`, `nl`, or `cat -n`:
+
+```sh
+tpf read README.md --offset 120 --limit 40 --numbered
+```
+
+`tpf read` keeps exact line-slice semantics, tracks read metadata separately, and routes MCP reads through the same code path.
+When tpf compresses a read or recognizes a repeated slice in the same session, it appends a retrieval hint like `[detail: tpf detail art_...]`. Run `tpf detail <handle>` to recover the full stored slice.
 
 ## MCP Server (Claude Code)
 
-tpf includes an MCP server with three tools that reduce file read and search tokens:
+tpf includes an MCP server with two complementary tool families:
 
 | Tool | Purpose | Savings | When to use |
 |------|---------|---------|-------------|
+| `tpf_read` | Exact-slice read backed by `tpf read` | recipe-dependent | Read-only exploration when you want exact numbered slices |
+| `tpf_detail` | Retrieve full stored content for a prior handle | n/a | Recover a slice after compression or reread dedup |
 | `tpf_context` | Compressed file read (strips comments, docstrings, types, whitespace) | 40-70% | Exploring code you won't edit |
 | `tpf_skeleton` | Ultra-compressed read (signatures only, bodies replaced) | 70-90% | Understanding module API surface |
 | `tpf_search` | Compressed grep results | 30-60% | Exploratory searches across codebase |
 
-All three are **read-only** — never use them for files you plan to edit (use the built-in `Read` tool for that).
+Use the built-in `Read` tool when you plan to edit a file immediately. Use `tpf_read` when you want exact slices without editing, `tpf_context` when you want compressed implementation details, and `tpf_skeleton` when you only need the API surface.
 
 ```sh
 cd mcp-server && npm install
@@ -211,6 +244,8 @@ Add to your project's `.mcp.json`:
   }
 }
 ```
+
+`tpf_read` shells out to `tpf read`, so CLI reads and MCP reads share the same slicing, numbering, tracking, and retrieval flow. When repeated reads are compressed to a diff or reference, the output includes a `[detail: tpf detail art_...]` hint that `tpf_detail` can recover later.
 
 ### Language-aware compression
 
@@ -284,9 +319,20 @@ Recipe pipeline (always in this order):
 3. `keep_lines` — keep only lines matching at least one regex
 4. `replace` — regex substitution within each line
 5. `multiline_replace` — regex substitution on full text (spans newlines, auto `(?s)`)
-6. `remove_blank_lines` — collapse consecutive blank lines
-7. `max_lines` — truncate (head/tail/both via `lines_from`)
-8. `on_empty` — fallback message if result is empty
+6. `json_extract` / `json_schema` / `stats_extract` — optional structured transforms
+7. `remove_blank_lines` — collapse consecutive blank lines
+8. `max_lines` — truncate (head/tail/both via `lines_from`)
+9. `on_empty` — fallback message if result is empty
+
+Useful Phase 2 recipe fields:
+- `match_flags` — require flags like `["--porcelain"]` before the recipe matches.
+- `exclude_flags` — skip the recipe when a flag like `--oneline` is present.
+- `passthrough_args` — disable recipe filtering for specific args or flags such as `["--raw"]`.
+- `[recipes.on_success]` / `[recipes.on_failure]` — choose a different filter pipeline by exit code.
+- `multiline_replace = [{ pattern = "...", replacement = "..." }]` — rewrite multi-line blocks such as SVGs, docstrings, or interface bodies.
+- `json_extract = ["field.path"]` — pull specific JSON or NDJSON fields.
+- `json_schema = true` — keep keys and value types instead of full JSON payloads.
+- `stats_extract = "diff"` — reduce a unified diff to file/addition/deletion stats.
 
 Project-scoped recipes use `match_project`:
 ```toml
@@ -296,9 +342,9 @@ match_command = "^jest|node_modules/.bin/jest"
 match_project = "my-frontend"
 ```
 
-### Passthrough
+### Generic Fallbacks And Passthrough
 
-Any command not matched by a recipe or built-in filter runs as passthrough — tpf executes it, tracks the tokens, but doesn't modify output. You still get analytics.
+Any command not matched by a recipe or built-in stub now gets one safe generic fallback pass first. TPF can strip ANSI noise, compact long paths, summarize large generic output, and extract test or error lines when the content kind allows it. Read-style output still stays conservative. If the fallback would not shrink the payload, tpf falls back to passthrough and still tracks the tokens for analytics.
 
 ### Never Rewritten
 
@@ -345,8 +391,8 @@ In interactive mode (`--ai` without `--save`), Claude launches as a chat session
 tpf summary                     # compact: all time + last 24h + last hour
 tpf summary --watch             # live refresh every 10s
 tpf summary --watch --interval 5  # refresh every 5s
-tpf top                         # top 10 commands by token spend
-tpf top --limit 20              # top 20
+tpf gain --top                  # top 10 commands by token spend
+tpf gain --top 20               # top 20
 ```
 
 ### Full dashboard
@@ -432,7 +478,7 @@ For commands where `TPF_PIPE` doesn't apply (e.g., sudo + pipe), or when you nee
 tpf exec 'sudo git log | head'
 ```
 
-`tpf exec` runs the entire string through `sh -c` and captures the final output. Recipe filtering is skipped for piped/exec commands since the pipeline already shapes the output.
+`tpf exec` runs the entire string through `sh -c` and captures the final output. Recipe filtering is skipped for piped/exec commands since the pipeline already shapes the output, but tpf still applies the same conservative pipe-safe cleanup it uses for `TPF_PIPE`.
 
 ## Configuration
 
@@ -470,7 +516,8 @@ Copy this block into your project's `CLAUDE.md`, `AGENTS.md`, or equivalent. Rem
 
 tpf is installed as a CLI proxy and MCP server that compresses command output and file reads before they enter your context window. 40-90% token savings.
 
-### Reading files (MCP tools)
+**Reading files:** Use `tpf read /path --offset N --limit M --numbered` for exact-slice CLI exploration. In MCP, use `tpf_read` for the same exact-slice behavior, `tpf_context` for compressed implementation details, and `tpf_skeleton` when you only need signatures. Use the built-in `Read` tool only when you will immediately `Edit` that file.
+If tpf returns a `[detail: tpf detail art_...]` hint, use `tpf detail <handle>` or `tpf_detail` (MCP) to recover the full stored slice.
 
 Three tools, pick based on intent:
 
@@ -498,12 +545,10 @@ Never prefix: cd, echo, cat, head, tail, mkdir, rm, mv, cp, chmod, pwd, export, 
 ### Quick analytics
 
 `tpf summary` — compact savings overview (all time + last 24h + last hour).
-`tpf top` — top 10 commands by token spend.
+`tpf gain --top` — top commands by token spend.
 `tpf gain` — full analytics dashboard.
 
-### Truncated output
-
-tpf may truncate. Failed commands save full output to a tee file — path shown in the error hint.
+**Truncated output:** tpf may truncate. Failed commands save full output to a tee file and also emit a `tpf detail` handle in the error hint when artifact storage is available.
 ````
 
 ## Architecture
@@ -514,8 +559,9 @@ src/
   config.rs     ~/.config/tpf/config.toml (serde + TOML defaults)
   registry.rs   RegexSet command classification + stub filters + rewrite logic
   rewrite.rs    tpf rewrite entry point (hook adapter protocol)
+  read.rs       first-class `tpf read` flow: exact line slices + read tracking metadata
   tracking.rs   SQLite: record, query, aggregate, pipeline patterns
-  recipes.rs    TOML recipe engine: load, match, 8-step filter pipeline (incl. multiline_replace)
+  recipes.rs    TOML recipe engine: load, match, exit-code branching + multiline/structured transforms
   gain.rs       Analytics dashboard (terminal tables + JSON export)
   analyze.rs    Opportunity detection + AI recipe generation via Claude
   learn.rs      Raw I/O capture to files for analysis

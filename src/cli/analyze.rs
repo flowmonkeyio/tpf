@@ -290,7 +290,17 @@ fn run_live_test(test_cmd: &str, project_filter: Option<&str>) -> Result<()> {
         }
         None => utils::resolve_project_root(),
     };
-    let (filtered, filter_type) = registry::filter_output(test_cmd, &raw, &recipe_book, &project);
+    let mut context = crate::filter::context::FilterContext::from_parts(
+        test_cmd,
+        Some("analyze-live-test"),
+        None,
+        exit_code,
+        false,
+        false,
+        None,
+    );
+    context.project_path = project.clone();
+    let (filtered, filter_type) = registry::filter_output(&context, &raw, &recipe_book);
 
     let input_tokens = utils::estimate_tokens(&raw);
     let output_tokens = utils::estimate_tokens(&filtered);
@@ -358,8 +368,17 @@ fn run_dry_run(pattern: &str, project_filter: Option<&str>) -> Result<()> {
         let raw_content =
             std::fs::read_to_string(&sample.raw_path).unwrap_or_else(|_| sample.content.clone());
 
-        let (filtered, filter_type) =
-            registry::filter_output(&sample.full_command, &raw_content, &recipe_book, &project);
+        let mut context = crate::filter::context::FilterContext::from_parts(
+            &sample.full_command,
+            Some("analyze-dry-run"),
+            None,
+            0,
+            false,
+            false,
+            None,
+        );
+        context.project_path = project.clone();
+        let (filtered, filter_type) = registry::filter_output(&context, &raw_content, &recipe_book);
 
         let input_tokens = utils::estimate_tokens(&raw_content);
         let output_tokens = utils::estimate_tokens(&filtered);
@@ -622,6 +641,9 @@ name = "descriptive-kebab-case-name"
 description = "What this filter does and why"
 match_command = "^regex_matching_the_specific_command"
 {match_project_line}
+# match_flags = ["--porcelain"]          # optional: require these flags
+# exclude_flags = ["--oneline"]          # optional: skip when these flags are present
+# passthrough_args = ["--raw"]           # optional: bypass recipe filtering for exact args/flags
 
 [recipes.filter]
 strip_ansi = true
@@ -634,6 +656,15 @@ replace = [                              # regex substitution WITHIN each line
 remove_blank_lines = true
 max_lines = 50
 lines_from = "tail"   # "head" (default), "tail", or "both"
+# json_extract = ["message", "meta.status"]   # optional structured extraction
+# json_schema = true                           # optional schema-only output
+# stats_extract = "diff"                       # optional summary stats
+
+# [recipes.on_success]                         # optional exit-code branch
+# keep_lines = ["^test result", "^ok\\b"]
+
+# [recipes.on_failure]                         # optional exit-code branch
+# keep_lines = ["^error", "^FAIL", "^FAILED", "panic"]
 ```
 
 Technical notes on the TOML format:
@@ -645,7 +676,7 @@ Technical notes on the TOML format:
   - `"head"` (default): keep first N lines — good for build output, test results
   - `"tail"`: keep last N lines — good for streaming logs (docker logs, server logs)
   - `"both"`: keep first N/2 + last N/2 lines — good for seeing both header and recent output
-- Pipeline order: strip_ansi → remove_lines → keep_lines → replace → remove_blank_lines → max_lines+lines_from
+- Pipeline order: strip_ansi → remove_lines → keep_lines → replace → structured transforms (stats/json) → remove_blank_lines → max_lines+lines_from
 - If output becomes empty after filtering, TPF shows "[N lines filtered by recipe 'name']"
 
 Target 50-80% token savings. Be aggressive on noise. Never filter: errors, warnings, status changes, failure messages."#,

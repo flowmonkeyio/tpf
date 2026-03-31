@@ -219,6 +219,8 @@ struct RecentRow {
     timestamp: String,
     #[tabled(rename = "Command")]
     command: String,
+    #[tabled(rename = "Shape")]
+    shape: String,
     #[tabled(rename = "Saved")]
     saved: String,
     #[tabled(rename = "Savings")]
@@ -566,6 +568,11 @@ pub fn run(
                 .map(|r| RecentRow {
                     timestamp: r.timestamp.get(5..16).unwrap_or(&r.timestamp).to_string(),
                     command: truncate_cmd(&r.original_cmd, 28),
+                    shape: if r.injected_profile.is_empty() {
+                        "-".to_string()
+                    } else {
+                        truncate_cmd(&r.injected_profile, 18)
+                    },
                     saved: format_number(r.saved_tokens),
                     pct: format!("{:.1}%", r.savings_pct),
                     tool: if r.llm_tool.is_empty() {
@@ -771,6 +778,8 @@ fn print_json(
             .map(|r| serde_json::json!({
                 "timestamp": r.timestamp,
                 "original_cmd": r.original_cmd,
+                "effective_cmd": r.effective_cmd,
+                "injected_profile": r.injected_profile,
                 "input_tokens": r.input_tokens,
                 "output_tokens": r.output_tokens,
                 "saved_tokens": r.saved_tokens,

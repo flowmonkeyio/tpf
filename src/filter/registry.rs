@@ -1,12 +1,14 @@
 //! Command classification, stub filters, and the rewrite engine.
 //!
-//! Three-tier classification: Supported (stub filter), Unsupported (passthrough), Ignored (never rewritten).
+//! Four-tier classification: recipe > stub > generic fallback > passthrough.
 //! Rewrite handles chains (`&&`, `;`), pipelines (`|` via `TPF_PIPE`), env prefixes, and sudo.
 
 use lazy_static::lazy_static;
 use regex::{Regex, RegexSet};
 
-use super::recipes::RecipeBook;
+use super::context::FilterContext;
+use super::generic;
+use super::recipes::{RecipeBook, RecipeMatch};
 use crate::utils::strip_ansi;
 
 lazy_static! {
@@ -71,27 +73,44 @@ pub fn apply_filter(category: &str, _cmd: &str, output: &str) -> String {
     }
 }
 
-/// The brain's unified filter decision: recipe > stub > passthrough.
+/// The brain's unified filter decision: recipe > stub > generic fallback > passthrough.
 /// Returns (filtered_output, filter_type_string).
 pub fn filter_output(
-    cmd: &str,
+    context: &FilterContext,
     output: &str,
     recipes: &RecipeBook,
-    project: &str,
 ) -> (String, String) {
     // 1. Check recipes (more specific, learned knowledge)
-    if let Some(recipe) = recipes.find(cmd, project) {
-        let filtered = recipe.apply(output);
-        return (filtered, format!("recipe:{}", recipe.name));
+    for cmd in context.matching_commands() {
+        if let Some(recipe_match) = recipes.resolve(cmd, &context.project_path) {
+            match recipe_match {
+                RecipeMatch::Apply(recipe) => {
+                    let filtered = recipe.apply_with_context(output, context);
+                    return (filtered, recipe.filter_type(context.exit_code));
+                }
+                RecipeMatch::Passthrough(recipe) => {
+                    return (
+                        strip_ansi(output),
+                        format!("recipe:{}:passthrough", recipe.name),
+                    );
+                }
+            }
+        }
     }
 
     // 2. Check hardcoded stubs (generic knowledge)
-    let classification = classify_command(cmd);
+    let stub_cmd = if !context.normalized_cmd.is_empty() {
+        context.normalized_cmd.as_str()
+    } else {
+        context.source_cmd.as_str()
+    };
+    let classification = classify_command(stub_cmd);
     match classification {
         Classification::Supported { ref category } => {
-            (apply_filter(category, cmd, output), "stub".to_string())
+            (apply_filter(category, stub_cmd, output), "stub".to_string())
         }
-        _ => (strip_ansi(output), "passthrough".to_string()),
+        _ => generic::filter_output(context, output)
+            .unwrap_or_else(|| (strip_ansi(output), "passthrough".to_string())),
     }
 }
 

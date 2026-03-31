@@ -36,6 +36,8 @@ pub struct Config {
     pub hooks: HooksConfig,
     #[serde(default)]
     pub learn: LearnConfig,
+    #[serde(default)]
+    pub execution_shaping: ExecutionShapingConfig,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -72,6 +74,42 @@ pub struct HooksConfig {
     pub exclude_commands: Vec<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct ExecutionShapingConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub profiles: Vec<String>,
+}
+
+impl ExecutionShapingConfig {
+    pub fn canonical_profiles(&self) -> Vec<String> {
+        self.profiles
+            .iter()
+            .map(|profile| canonicalize_profile_name(profile))
+            .collect()
+    }
+
+    pub fn active_profiles(&self) -> Vec<String> {
+        unique_strings(
+            self.canonical_profiles()
+                .into_iter()
+                .filter(|profile| crate::execution_shaping::is_known_profile(profile))
+                .collect(),
+        )
+    }
+
+    pub fn unknown_profiles(&self) -> Vec<String> {
+        unique_strings(
+            self.canonical_profiles()
+                .into_iter()
+                .filter(|profile| !profile.is_empty())
+                .filter(|profile| !crate::execution_shaping::is_known_profile(profile))
+                .collect(),
+        )
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -79,6 +117,7 @@ impl Default for Config {
             tee: TeeConfig::default(),
             hooks: HooksConfig::default(),
             learn: LearnConfig::default(),
+            execution_shaping: ExecutionShapingConfig::default(),
         }
     }
 }
@@ -204,6 +243,12 @@ impl Config {
     }
 
     fn config_path() -> Option<PathBuf> {
+        if let Ok(path) = std::env::var("TPF_CONFIG_PATH") {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
         Some(dirs::home_dir()?.join(".config/tpf/config.toml"))
     }
 
@@ -212,6 +257,31 @@ impl Config {
             .map(|h| h.join(".local/share/tpf/tracking.db"))
             .unwrap_or_else(|| PathBuf::from("/tmp/tpf/tracking.db"))
     }
+}
+
+fn canonicalize_profile_name(name: &str) -> String {
+    let mut canonical = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            canonical.push(ch.to_ascii_lowercase());
+        } else {
+            canonical.push('_');
+        }
+    }
+    while canonical.contains("__") {
+        canonical = canonical.replace("__", "_");
+    }
+    canonical.trim_matches('_').to_string()
+}
+
+fn unique_strings(values: Vec<String>) -> Vec<String> {
+    let mut unique = Vec::new();
+    for value in values {
+        if !unique.contains(&value) {
+            unique.push(value);
+        }
+    }
+    unique
 }
 
 #[cfg(test)]
@@ -229,6 +299,8 @@ mod tests {
         assert_eq!(config.tee.max_file_size, 1_048_576);
         assert_eq!(config.tee.min_size, 500);
         assert!(config.hooks.exclude_commands.is_empty());
+        assert!(!config.execution_shaping.enabled);
+        assert!(config.execution_shaping.profiles.is_empty());
     }
 
     #[test]
@@ -279,6 +351,10 @@ max_files = 10
 
 [hooks]
 exclude_commands = ["npm", "yarn"]
+
+[execution_shaping]
+enabled = true
+profiles = ["git_status_porcelain_v1"]
 "#;
         let config: Config = toml::from_str(toml_str).expect("should parse");
         assert!(!config.tracking.enabled);
@@ -286,5 +362,48 @@ exclude_commands = ["npm", "yarn"]
         assert_eq!(config.tee.mode, "always");
         assert_eq!(config.tee.max_files, 10);
         assert_eq!(config.hooks.exclude_commands, vec!["npm", "yarn"]);
+        assert!(config.execution_shaping.enabled);
+        assert_eq!(
+            config.execution_shaping.profiles,
+            vec!["git_status_porcelain_v1"]
+        );
+    }
+
+    #[test]
+    fn test_execution_shaping_profile_names_are_canonicalized() {
+        let config = ExecutionShapingConfig {
+            enabled: true,
+            profiles: vec![
+                "git-status-porcelain-v1".to_string(),
+                " Git_Status_Porcelain_V1 ".to_string(),
+            ],
+        };
+        assert_eq!(
+            config.canonical_profiles(),
+            vec![
+                "git_status_porcelain_v1".to_string(),
+                "git_status_porcelain_v1".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn test_execution_shaping_unknown_profiles_are_reported() {
+        let config = ExecutionShapingConfig {
+            enabled: true,
+            profiles: vec![
+                "git_status_porcelain_v1".to_string(),
+                "future-profile".to_string(),
+                "future profile".to_string(),
+            ],
+        };
+        assert_eq!(
+            config.active_profiles(),
+            vec!["git_status_porcelain_v1".to_string()]
+        );
+        assert_eq!(
+            config.unknown_profiles(),
+            vec!["future_profile".to_string()]
+        );
     }
 }

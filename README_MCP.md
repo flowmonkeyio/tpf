@@ -1,14 +1,14 @@
 # tpf — Installation & Integration Guide
 
-How to install tpf's CLI hook and MCP server for any project using Claude Code.
+How to install tpf's CLI hook and MCP server for a Claude Code project.
 
-## Current paths (this machine)
+## Example Paths
 
 | Component | Path |
 |-----------|------|
-| tpf binary | `/Users/adilevinshtein/.cargo/bin/tpf` |
-| tpf source | `/Users/adilevinshtein/Documents/dev/tpf` |
-| MCP server | `/Users/adilevinshtein/Documents/dev/tpf/mcp-server/index.js` |
+| tpf binary | `/absolute/path/to/tpf` |
+| tpf source | `/absolute/path/to/tpf-source` |
+| MCP server | `/absolute/path/to/tpf-source/mcp-server/index.js` |
 | Recipes | `~/.config/tpf/recipes/` |
 | Tracking DB | `~/.local/share/tpf/tracking.db` |
 | Hook script | `~/.claude/hooks/tpf-rewrite.sh` |
@@ -24,9 +24,9 @@ cargo install --path .
 cd mcp-server && npm install
 ```
 
-## Part 1: CLI Hook (Bash command compression)
+## Part 1: CLI Hook
 
-The CLI hook intercepts every Bash command Claude Code runs and routes it through tpf for filtering. Automatic — no agent awareness needed.
+The CLI hook intercepts Bash commands Claude Code runs and routes them through tpf automatically.
 
 ### Install
 
@@ -35,75 +35,79 @@ tpf init --tool claude
 ```
 
 This creates:
-- `~/.claude/hooks/tpf-rewrite.sh` — hook script that rewrites commands
-- `~/.claude/settings.json` — `PreToolUse` hook entry for Bash commands
-- `~/.config/tpf/recipes/` — starter recipes (git, test runners, rg)
+- `~/.claude/hooks/tpf-rewrite.sh`
+- `~/.claude/settings.json` with a `PreToolUse` hook
+- starter recipes in `~/.config/tpf/recipes/`
 
 ### Verify
 
 ```sh
-tpf gain    # should show tracked commands after a few Bash calls
+tpf gain
 ```
 
-### What it does
+### What It Does
 
 Every Bash command goes through `tpf rewrite`:
-- `git status` → `TPF_LLM_TOOL=claude tpf git status` (filtered output)
-- `echo hello` → unchanged (ignored commands pass through)
-- `git log | head` → `TPF_LLM_TOOL=claude TPF_PIPE='head' tpf git log`
+- `git status` -> `TPF_LLM_TOOL=claude tpf git status`
+- `echo hello` -> unchanged
+- `git log | head` -> `TPF_LLM_TOOL=claude TPF_PIPE='head' tpf git log`
 
-The hook is transparent — agents don't know tpf exists. Output just arrives cleaner and shorter.
+Savings are usually 10-50% on shell output and can reach much higher on large diffs, logs, and test runs.
 
-### Savings: 10-50% on shell output (up to 99% on large diffs/logs)
+## Part 2: MCP Server
 
-## Part 2: MCP Server (file read + search compression)
-
-The MCP server provides three tools that agents must explicitly choose to use. Requires a CLAUDE.md prompt to teach agents when to use them.
+The MCP server gives agents both exact-slice and aggressively compressed read/search tools.
 
 ### Install
 
-**Step 1:** Add `.mcp.json` to your project root:
+Add `.mcp.json` to your project root:
 
 ```json
 {
   "mcpServers": {
     "tpf": {
       "command": "node",
-      "args": ["/Users/adilevinshtein/Documents/dev/tpf/mcp-server/index.js"],
+      "args": ["/absolute/path/to/tpf-source/mcp-server/index.js"],
       "env": {
-        "TPF_PATH": "/Users/adilevinshtein/.cargo/bin/tpf"
+        "TPF_PATH": "/absolute/path/to/tpf"
       }
     }
   }
 }
 ```
 
-`TPF_PATH` is optional — the server auto-detects via `which tpf` or `~/.cargo/bin/tpf`. For other machines, find paths with:
+`TPF_PATH` is optional. The server auto-detects `tpf` via `which tpf` or `~/.cargo/bin/tpf`.
+
+To find the right paths on your machine:
+
 ```sh
 echo "tpf binary: $(which tpf)"
 echo "mcp server: $(find ~ -path '*/tpf/mcp-server/index.js' 2>/dev/null | head -1)"
 ```
 
-**Step 2:** Restart your IDE (VSCode, Cursor, etc.) to load the MCP server.
+Restart your IDE after adding the config.
 
-**Step 3:** Add this prompt to your project's `CLAUDE.md`:
+### Prompt To Add To `CLAUDE.md`
 
-```markdown
+````markdown
 ## tpf — Token Proxy Filter
 
 tpf is installed as a CLI proxy and MCP server that compresses command output and file reads before they enter your context window. 40-90% token savings.
 
-### Reading files (MCP tools)
+**Reading files:** Use `tpf read /path --offset N --limit M --numbered` for exact-slice CLI exploration. In MCP, use `tpf_read` for the same exact-slice behavior, `tpf_context` for compressed implementation details, and `tpf_skeleton` when you only need signatures. Use the built-in `Read` tool only when you will immediately `Edit` that file.
+If tpf returns a `[detail: tpf detail art_...]` hint, use `tpf detail <handle>` or `tpf_detail` (MCP) to recover the full stored slice.
 
-Three tools, pick based on intent:
+Five MCP tools, pick based on intent:
 
 | Tool | Use when | Saves |
 |------|----------|-------|
+| `tpf_read` | Exact-slice read-only exploration | recipe-dependent |
+| `tpf_detail` | Recover full stored content for a prior handle | n/a |
 | `tpf_context` | Exploring code you WON'T edit — strips comments, docstrings, types | 40-70% |
 | `tpf_skeleton` | Understanding API surface — shows only signatures, no bodies | 70-90% |
 | `Read` (built-in) | You WILL edit the file — Edit needs exact original content | 0% |
 
-**Decision rule:** Will you Edit this file? → `Read`. Need implementation details? → `tpf_context`. Just need to know what functions/classes exist? → `tpf_skeleton`.
+**Decision rule:** Will you Edit this file? -> `Read`. Need an exact slice without editing? -> `tpf_read`. Need implementation details? -> `tpf_context`. Just need to know what functions/classes exist? -> `tpf_skeleton`.
 
 `tpf_search` is available for exploratory grep searches with compressed results.
 
@@ -116,81 +120,73 @@ Never prefix: cd, echo, cat, head, tail, mkdir, rm, mv, cp, chmod, pwd, export, 
 
 **Chains:** Prefix each: `source .env && tpf psql "$DB" -c "SELECT *"`.
 
-**Don't prefix:** redirections (>, <), || , &, $(), backticks.
-```
+**Don't prefix:** redirections (>, <), ||, &, $(), backticks.
+````
 
 ### Verify
 
-After IDE restart, the tools should appear. Test with:
-- Ask Claude to "use tpf_context to read <some file>"
-- Check `tpf gain --history` — MCP reads appear as `filter read-code-js`, etc.
+After restart:
+- ask Claude to use `tpf_read` or `tpf_context` on a file
+- ask Claude to use `tpf_search`
+- check `tpf gain --history`
 
-### Tools reference
+### Tool Reference
 
 | Tool | Parameters | Savings | Use case |
-|------|-----------|---------|----------|
+|------|------------|---------|----------|
+| `tpf_read` | `file_path`, `offset?`, `limit?` | recipe-dependent | Exact-slice read with reread/detail support |
+| `tpf_detail` | `handle` | n/a | Recover stored content |
 | `tpf_context` | `file_path`, `offset?`, `limit?` | 40-70% | Read code/docs with compression |
-| `tpf_skeleton` | `file_path` | 70-90% | Signatures only, no bodies |
-| `tpf_search` | `pattern`, `path?`, `glob?`, `max_results?` | 30-60% | Compressed ripgrep |
+| `tpf_skeleton` | `file_path` | 70-90% | Signatures only |
+| `tpf_search` | `pattern`, `path?`, `glob?`, `max_results?` | 30-60% | Compressed search |
 
-### Language-aware routing (tpf_context)
+### Routing Notes
 
-| Extensions | Recipe | What's stripped |
-|------------|--------|----------------|
-| `.js/.jsx/.ts/.tsx` | `code-js` | Comments, JSDoc, console.log, Tailwind, SVGs, TS interfaces |
-| `.py` | `code-py` | `#` comments, docstrings, type hints, print/logger |
-| `.rs` | `code-rs` | Doc comments, block comments, long panic messages |
-| `.md/.json/.yaml/.toml` | `doc-compress` | Markdown formatting, table borders, whitespace |
-| Other code | `code-generic` | `//` and `#` comments, block comments, indentation |
-
-### Skeletonization (tpf_skeleton)
-
-Uses real parsers when available:
-- **JS/TS**: esbuild strips types, then brace-counting collapses function bodies
-- **Python**: `ast` module identifies function bodies, replaces with `pass  # ...`
-- **Other**: regex-based brace counting (C-family languages)
+- `tpf_read` uses the Rust CLI read path directly.
+- `tpf_context` routes file slices through synthetic commands like `read-code-js` and `read-doc`.
+- `tpf_skeleton` collapses bodies before filtering.
+- `tpf_search` uses `rg` when available and falls back to `grep`.
 
 ## Recipes
 
-Recipes live in `~/.config/tpf/recipes/*.toml`. They control what gets compressed.
+Recipes live in `~/.config/tpf/recipes/*.toml`.
 
 ```sh
-tpf recipes             # list active recipes
-tpf recipes --validate  # check regex patterns
-tpf analyze             # find high-waste commands (no AI)
-tpf analyze --ai        # AI-suggest new recipes (requires claude CLI)
+tpf recipes
+tpf recipes --validate
+tpf analyze
+tpf analyze --ai
 ```
 
 ## Monitoring
 
 ```sh
-tpf summary             # quick: all time + last 24h + last hour
-tpf summary --watch     # live refresh every 10s
-tpf top                 # top commands by token spend
-tpf gain                # full dashboard
-tpf gain --history      # recent commands with savings
-tpf gain --tool claude  # filter to Claude Code only
+tpf summary
+tpf summary --watch
+tpf gain --top
+tpf gain
+tpf gain --history
+tpf gain --tool claude
 ```
 
 ## Troubleshooting
 
 **MCP tools don't appear after IDE restart:**
-- Check `.mcp.json` exists in project root (not subdirectory)
-- Verify path to `index.js` is absolute
-- Run `node /path/to/tpf/mcp-server/index.js` manually — should hang (waiting for stdin)
-- Check IDE MCP logs for errors
+- Check `.mcp.json` is in the project root.
+- Verify the `index.js` path is absolute.
+- Run `node /path/to/tpf/mcp-server/index.js` manually; it should wait on stdin.
+- Check IDE MCP logs for startup errors.
 
 **CLI hook not intercepting commands:**
-- Run `tpf init --tool claude` to reinstall
-- Check `~/.claude/settings.json` has a `PreToolUse` hook
-- Check `~/.claude/hooks/tpf-rewrite.sh` exists and is executable
+- Re-run `tpf init --tool claude`.
+- Check `~/.claude/settings.json` for a `PreToolUse` hook.
+- Check `~/.claude/hooks/tpf-rewrite.sh` exists and is executable.
 
 **0% savings on commands:**
-- Run `tpf recipes` — check matching recipes exist
-- Test manually: `echo "test content" | tpf filter --cmd read-code-js -v`
-- Check for recipe conflicts: project-scoped recipes match first
+- Run `tpf recipes`.
+- Test manually with `echo "test content" | tpf filter --source-cmd read-code-js -v`.
+- Check for recipe conflicts; project-scoped recipes match first.
 
 **Agent ignores tpf tools:**
-- CLAUDE.md must be in project root (not a subdirectory)
-- Agent sessions started before CLAUDE.md update won't see the change
-- New sessions pick it up automatically
+- `CLAUDE.md` must be in the project root.
+- Existing sessions may need to be restarted to pick up the prompt change.
