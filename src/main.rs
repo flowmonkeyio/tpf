@@ -29,11 +29,18 @@ use std::ffi::OsString;
     name = "tpf",
     version,
     about = "Token Proxy Filter — minimize LLM token consumption",
-    after_help = "Run any command through TPF:\n  tpf git status\n  tpf cargo test\n  tpf ls -la\n  tpf read README.md --offset 120 --limit 40 --numbered\n\nSupported: git, cargo, ls, eza, exa, find, tree, and first-class read exploration"
+    after_help = "Run any command through TPF:\n  tpf git status\n  tpf cargo test\n  tpf ls -la\n  tpf read README.md --offset 120 --limit 40 --numbered\n  tpf --passthrough-tty node src/cli.js workflow run ...\n\nSupported: git, cargo, ls, eza, exa, find, tree, and first-class read exploration"
 )]
 struct Cli {
     #[arg(short, long, global = true)]
     verbose: bool,
+
+    #[arg(
+        long,
+        global = true,
+        help = "Bypass filtering/shaping, inherit stdio directly, and preserve TTY interaction"
+    )]
+    passthrough_tty: bool,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -210,6 +217,7 @@ enum Commands {
 
 fn main() {
     let cli = Cli::parse();
+    let passthrough_tty = cli.passthrough_tty;
 
     let result = match cli.command {
         None => cli::status::run(),
@@ -315,8 +323,8 @@ fn main() {
         }) => run_summary(tool, project, watch, interval),
         Some(Commands::Init { tool }) => cli::setup::init(tool),
         Some(Commands::Uninstall { tool }) => cli::setup::uninstall(tool),
-        Some(Commands::Exec { args }) => execute_shell_pipeline(args, cli.verbose),
-        Some(Commands::External(args)) => execute_filtered(args, cli.verbose),
+        Some(Commands::Exec { args }) => execute_shell_pipeline(args, cli.verbose, passthrough_tty),
+        Some(Commands::External(args)) => execute_filtered(args, cli.verbose, passthrough_tty),
     };
 
     if let Err(e) = result {
@@ -613,6 +621,62 @@ struct ExecutionResult {
     context: filter::context::FilterContext,
 }
 
+fn execute_passthrough_tty(
+    cmd_name: &str,
+    args: &[String],
+    source_cmd: &str,
+    route: &'static str,
+    is_exec: bool,
+) -> Result<()> {
+    let config = config::Config::load().unwrap_or_default();
+    let timer = tracking::TimedExecution::start();
+    let status = std::process::Command::new(cmd_name)
+        .args(args)
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .status()
+        .with_context(|| format!("Failed to execute in passthrough TTY mode: {}", source_cmd))?;
+
+    let exit_code = status.code().unwrap_or(1);
+    let context = filter::context::FilterContext::from_parts(
+        source_cmd,
+        Some(route),
+        None,
+        exit_code,
+        false,
+        is_exec,
+        None,
+    );
+
+    if config.tracking.enabled {
+        let db_path = config.resolve_db_path();
+        let tpf_cmd = if is_exec {
+            format!(
+                "tpf --passthrough-tty exec {}",
+                utils::shell_quote(source_cmd)
+            )
+        } else {
+            format!("tpf --passthrough-tty {}", source_cmd)
+        };
+        timer.track(
+            &db_path,
+            &tpf_cmd,
+            "",
+            "",
+            "passthrough:tty",
+            config.tracking.history_days,
+            &context,
+        );
+    }
+
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
+
+    Ok(())
+}
+
 /// Pipe input through a shell command, returning (output, exit_code).
 fn pipe_through(input: &str, pipe_cmd: &str) -> Result<(String, i32)> {
     use std::io::Write;
@@ -768,7 +832,7 @@ fn process_output(
     Ok(())
 }
 
-fn execute_filtered(args: Vec<OsString>, verbose: bool) -> Result<()> {
+fn execute_filtered(args: Vec<OsString>, verbose: bool, passthrough_tty: bool) -> Result<()> {
     let str_args: Vec<String> = args
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
@@ -781,6 +845,16 @@ fn execute_filtered(args: Vec<OsString>, verbose: bool) -> Result<()> {
     let pipe_cmd = std::env::var("TPF_PIPE").ok().filter(|s| !s.is_empty());
     // Clear so it doesn't leak to the child command
     std::env::remove_var("TPF_PIPE");
+
+    if passthrough_tty {
+        if pipe_cmd.is_some() {
+            anyhow::bail!("--passthrough-tty cannot be combined with TPF_PIPE");
+        }
+        if verbose {
+            eprintln!("tpf: passthrough_tty=on command={:?}", full_cmd);
+        }
+        return execute_passthrough_tty(&str_args[0], &str_args[1..], &full_cmd, "command", false);
+    }
 
     let config = config::Config::load().unwrap_or_default();
     let recipe_book = filter::recipes::RecipeBook::load();
@@ -895,10 +969,23 @@ fn execute_filtered(args: Vec<OsString>, verbose: bool) -> Result<()> {
     process_output(result, timer, &config, &recipe_book, verbose)
 }
 
-fn execute_shell_pipeline(args: Vec<String>, verbose: bool) -> Result<()> {
+fn execute_shell_pipeline(args: Vec<String>, verbose: bool, passthrough_tty: bool) -> Result<()> {
     let full_cmd = args.join(" ");
     if full_cmd.is_empty() {
         anyhow::bail!("No command provided");
+    }
+
+    if passthrough_tty {
+        if verbose {
+            eprintln!("tpf: passthrough_tty=on exec={:?}", full_cmd);
+        }
+        return execute_passthrough_tty(
+            "sh",
+            &["-c".to_string(), full_cmd.clone()],
+            &full_cmd,
+            "exec",
+            true,
+        );
     }
 
     let config = config::Config::load().unwrap_or_default();

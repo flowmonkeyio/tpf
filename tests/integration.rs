@@ -97,6 +97,7 @@ fn test_guide_prints_instructions() {
     assert!(stdout.contains("TPF (Token Proxy Filter)"));
     assert!(stdout.contains("Prefix commands with tpf"));
     assert!(stdout.contains("TPF_PIPE"));
+    assert!(stdout.contains("--passthrough-tty"));
     assert!(stdout.contains("tpf filter"));
     assert!(stdout.contains("tpf analyze"));
     assert!(stdout.contains("tpf recipes"));
@@ -587,6 +588,68 @@ fn test_pipe_strips_ansi() {
     assert!(!stdout.contains("\x1b["));
     assert!(stdout.contains("red"));
     assert!(stdout.contains("normal"));
+}
+
+#[test]
+fn test_passthrough_tty_inherits_stdio_and_tracks_metadata_only() {
+    use rusqlite::Connection;
+    use tempfile::tempdir;
+
+    let tmp = tempdir().expect("should create tempdir");
+    let db_path = tmp.path().join("tty.db");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("TPF_DB_PATH", &db_path)
+        .args([
+            "--passthrough-tty",
+            "sh",
+            "-c",
+            "printf 'out\\n'; printf 'err\\n' >&2",
+        ])
+        .output()
+        .expect("should run passthrough tty command");
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stdout.contains("out"));
+    assert!(stderr.contains("err"));
+
+    let conn = Connection::open(&db_path).expect("should open tracking db");
+    let row = conn
+        .query_row(
+            "SELECT route, filter_type, input_tokens, output_tokens, saved_tokens FROM commands LIMIT 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            },
+        )
+        .expect("should read tracked row");
+
+    assert_eq!(row.0, "command");
+    assert_eq!(row.1, "passthrough:tty");
+    assert_eq!(row.2, 0);
+    assert_eq!(row.3, 0);
+    assert_eq!(row.4, 0);
+}
+
+#[test]
+fn test_passthrough_tty_rejects_tpf_pipe() {
+    let output = tpf_bin()
+        .env("TPF_PIPE", "cat")
+        .args(["--passthrough-tty", "echo", "hello"])
+        .output()
+        .expect("should run");
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--passthrough-tty cannot be combined with TPF_PIPE"));
 }
 
 #[test]
