@@ -448,7 +448,7 @@ Any LLM agent can learn how to use tpf by running one command:
 tpf guide
 ```
 
-This prints complete usage instructions covering prefixing, piping, chaining, stdin filtering, recipes, learn mode, and analytics. Add `tpf guide` to your project's CLAUDE.md or AGENTS.md, or let the agent call it directly.
+This prints complete usage instructions covering prefixing, piping, chaining, interactive TTY passthrough, stdin filtering, recipes, learn mode, and analytics. Add `tpf guide` to your project's CLAUDE.md or AGENTS.md, or let the agent call it directly.
 
 ### How Hooks Work
 
@@ -479,6 +479,21 @@ tpf exec 'sudo git log | head'
 ```
 
 `tpf exec` runs the entire string through `sh -c` and captures the final output. Recipe filtering is skipped for piped/exec commands since the pipeline already shapes the output, but tpf still applies the same conservative pipe-safe cleanup it uses for `TPF_PIPE`.
+
+### Interactive TTY passthrough
+
+Normal `tpf ...` runs now automatically retry in passthrough TTY mode when a command emits a Guardrail-style TTY-required approval hint.
+
+If you already know a tool must talk to the terminal directly, you can still force the passthrough TTY path explicitly:
+
+```sh
+tpf --passthrough-tty node src/cli.js workflow run ...
+```
+
+That mode inherits stdin/stdout/stderr, bypasses execution-shaping and output filtering, and preserves interactive prompts. It's the right fit for first-run approval flows such as Guardrail creating its initial manifest.
+
+Use it only for that initial interactive approval step. After the manifest or approval state exists, go back to normal `tpf ...` runs so TPF can filter later non-interactive executions again.
+Do not combine it with `TPF_PIPE`.
 
 ## Configuration
 

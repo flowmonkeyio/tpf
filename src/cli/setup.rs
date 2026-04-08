@@ -99,6 +99,17 @@ Prefix each command separately. Skip ignored commands (cd, source, echo, etc.):
 
 Do NOT prefix: redirections (>, <), logical OR (||), background (&), or subshells ($(), backticks).
 
+### Interactive approvals that require a real TTY
+
+Normal `TPF_LLM_TOOL={tool} tpf ...` runs now automatically retry in passthrough TTY mode when a command emits a Guardrail-style TTY-required approval hint.
+
+If you already know a command must interact with the terminal directly, such as the first Guardrail approval run that creates a manifest, you can still force the mode explicitly:
+- `TPF_LLM_TOOL={tool} tpf --passthrough-tty node src/cli.js workflow run ...`
+
+That mode inherits stdin/stdout/stderr, disables output filtering and execution-shaping, and should only be used for the first interactive approval.
+After the manifest exists, go back to normal `TPF_LLM_TOOL={tool} tpf ...` runs so TPF can filter output again.
+Do not combine it with `TPF_PIPE`.
+
 ### Understanding filtered output
 
 TPF may trim output (remove noise lines, cap line count). When output is truncated, you'll see a note like `[882 total lines, showing first 200]`. If you need the full unfiltered output, use `tpf exec` as a fallback which runs the command through sh -c:
@@ -1049,6 +1060,8 @@ mod tests {
         assert!(codex.contains("TPF_LLM_TOOL=codex tpf git status"));
         assert!(codex.contains("NEVER prefix"));
         assert!(codex.contains("TPF_PIPE="));
+        assert!(codex.contains("--passthrough-tty"));
+        assert!(codex.contains("automatically retry"));
         assert!(codex.contains("exact argv"));
         assert!(codex.contains("tpf exec"));
 
