@@ -482,13 +482,15 @@ tpf exec 'sudo git log | head'
 
 ### Interactive TTY passthrough
 
-When a tool must talk to the terminal directly, run it through TPF's passthrough TTY mode instead of the normal filtered path:
+Normal `tpf ...` runs now automatically retry in passthrough TTY mode when a command emits a Guardrail-style TTY-required approval hint.
+
+If you already know a tool must talk to the terminal directly, you can still force the passthrough TTY path explicitly:
 
 ```sh
 tpf --passthrough-tty node src/cli.js workflow run ...
 ```
 
-This mode inherits stdin/stdout/stderr, bypasses execution-shaping and output filtering, and preserves interactive prompts. It's the right fit for first-run approval flows such as Guardrail creating its initial manifest.
+That mode inherits stdin/stdout/stderr, bypasses execution-shaping and output filtering, and preserves interactive prompts. It's the right fit for first-run approval flows such as Guardrail creating its initial manifest.
 
 Use it only for that initial interactive approval step. After the manifest or approval state exists, go back to normal `tpf ...` runs so TPF can filter later non-interactive executions again.
 Do not combine it with `TPF_PIPE`.

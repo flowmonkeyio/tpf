@@ -101,10 +101,12 @@ Do NOT prefix: redirections (>, <), logical OR (||), background (&), or subshell
 
 ### Interactive approvals that require a real TTY
 
-Use `TPF_LLM_TOOL={tool} tpf --passthrough-tty ...` when a command must interact with the terminal directly, such as the first Guardrail approval run that creates a manifest:
+Normal `TPF_LLM_TOOL={tool} tpf ...` runs now automatically retry in passthrough TTY mode when a command emits a Guardrail-style TTY-required approval hint.
+
+If you already know a command must interact with the terminal directly, such as the first Guardrail approval run that creates a manifest, you can still force the mode explicitly:
 - `TPF_LLM_TOOL={tool} tpf --passthrough-tty node src/cli.js workflow run ...`
 
-This mode inherits stdin/stdout/stderr, disables output filtering and execution-shaping, and should only be used for the first interactive approval.
+That mode inherits stdin/stdout/stderr, disables output filtering and execution-shaping, and should only be used for the first interactive approval.
 After the manifest exists, go back to normal `TPF_LLM_TOOL={tool} tpf ...` runs so TPF can filter output again.
 Do not combine it with `TPF_PIPE`.
 
@@ -1059,6 +1061,7 @@ mod tests {
         assert!(codex.contains("NEVER prefix"));
         assert!(codex.contains("TPF_PIPE="));
         assert!(codex.contains("--passthrough-tty"));
+        assert!(codex.contains("automatically retry"));
         assert!(codex.contains("exact argv"));
         assert!(codex.contains("tpf exec"));
 

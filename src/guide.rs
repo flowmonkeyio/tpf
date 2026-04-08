@@ -46,16 +46,20 @@ Redirections (>, <), logical OR (||), background (&), subshells ($(), backticks)
 
 ## Interactive approvals that require a real TTY
 
-Use `--passthrough-tty` when a tool must prompt on the terminal directly
-(for example, the first Guardrail approval run that creates a manifest):
+Normal `tpf ...` runs now automatically retry in passthrough TTY mode when a tool
+emits a Guardrail-style TTY-required approval hint.
+
+If you already know the command will prompt on the terminal directly
+(for example, the first Guardrail approval run that creates a manifest),
+you can still force the mode explicitly:
 
 ```
 tpf --passthrough-tty node src/cli.js workflow run ...
 ```
 
-This mode inherits stdin/stdout/stderr, disables filtering and execution-shaping,
-and should only be used for the initial interactive approval step.
-Once the manifest exists, go back to normal `tpf ...` runs so output can be filtered again.
+That mode inherits stdin/stdout/stderr and disables filtering and execution-shaping.
+Use it only for the initial interactive approval step. Once the manifest exists,
+go back to normal `tpf ...` runs so output can be filtered again.
 Do not combine it with `TPF_PIPE`.
 
 ## Filter text from stdin

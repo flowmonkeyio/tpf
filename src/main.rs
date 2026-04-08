@@ -23,6 +23,7 @@ mod utils;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::ffi::OsString;
+use std::io::IsTerminal;
 
 #[derive(Parser)]
 #[command(
@@ -621,6 +622,34 @@ struct ExecutionResult {
     context: filter::context::FilterContext,
 }
 
+fn output_requests_tty_retry(raw: &str) -> bool {
+    let normalized = raw.to_ascii_lowercase();
+    normalized.contains("requires_tty: true")
+        || normalized.contains("rerun_direct_with_tty: true")
+        || normalized.contains("unsupported_no_tty")
+        || normalized.contains("interactive approval required but stdin is not a tty")
+}
+
+fn has_interactive_tty() -> bool {
+    std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+        && std::io::stderr().is_terminal()
+}
+
+fn should_auto_retry_with_passthrough_tty(
+    exit_code: i32,
+    raw: &str,
+    already_passthrough_tty: bool,
+    retry_supported: bool,
+    interactive_tty_available: bool,
+) -> bool {
+    exit_code != 0
+        && !already_passthrough_tty
+        && retry_supported
+        && interactive_tty_available
+        && output_requests_tty_retry(raw)
+}
+
 fn execute_passthrough_tty(
     cmd_name: &str,
     args: &[String],
@@ -927,6 +956,23 @@ fn execute_filtered(args: Vec<OsString>, verbose: bool, passthrough_tty: bool) -
         exit_code
     };
 
+    if should_auto_retry_with_passthrough_tty(
+        final_exit_code,
+        &final_output,
+        passthrough_tty,
+        pipe_cmd.is_none(),
+        has_interactive_tty(),
+    ) {
+        eprintln!("tpf: detected TTY-required approval flow; rerunning with inherited stdio");
+        return execute_passthrough_tty(
+            &original_cmd_name,
+            &original_cmd_args,
+            &full_cmd,
+            "command",
+            false,
+        );
+    }
+
     let slug: String = original_cmd_name
         .chars()
         .map(|c| if c.is_alphanumeric() { c } else { '_' })
@@ -1015,6 +1061,25 @@ fn execute_shell_pipeline(args: Vec<String>, verbose: bool, passthrough_tty: boo
     let timer = tracking::TimedExecution::start();
     let (stdout, stderr, exit_code) = utils::execute_command("sh", &["-c", &full_cmd])
         .with_context(|| format!("Failed to execute pipeline: {}", full_cmd))?;
+    let raw = combine_output(stdout, stderr);
+
+    if should_auto_retry_with_passthrough_tty(
+        exit_code,
+        &raw,
+        passthrough_tty,
+        true,
+        has_interactive_tty(),
+    ) {
+        eprintln!("tpf: detected TTY-required approval flow; rerunning with inherited stdio");
+        return execute_passthrough_tty(
+            "sh",
+            &["-c".to_string(), full_cmd.clone()],
+            &full_cmd,
+            "exec",
+            true,
+        );
+    }
+
     let context = filter::context::FilterContext::from_parts(
         &full_cmd,
         Some("exec"),
@@ -1036,10 +1101,73 @@ fn execute_shell_pipeline(args: Vec<String>, verbose: bool, passthrough_tty: boo
 
     let result = ExecutionResult {
         tpf_cmd: format!("tpf exec {}", utils::shell_quote(&full_cmd)),
-        raw: combine_output(stdout, stderr),
+        raw,
         slug,
         context,
     };
 
     process_output(result, timer, &config, &recipe_book, verbose)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{output_requests_tty_retry, should_auto_retry_with_passthrough_tty};
+
+    #[test]
+    fn test_output_requests_tty_retry_machine_readable_hints() {
+        let raw = "requires_tty: true\nrerun_direct_with_tty: true\nsuggested_command: node src/cli.js workflow run";
+        assert!(output_requests_tty_retry(raw));
+    }
+
+    #[test]
+    fn test_output_requests_tty_retry_human_fallback_phrase() {
+        assert!(output_requests_tty_retry(
+            "Interactive approval required but stdin is not a TTY."
+        ));
+        assert!(output_requests_tty_retry("unsupported_no_tty"));
+    }
+
+    #[test]
+    fn test_output_requests_tty_retry_ignores_unrelated_output() {
+        assert!(!output_requests_tty_retry("permission denied"));
+    }
+
+    #[test]
+    fn test_should_auto_retry_with_passthrough_tty_requires_eligible_conditions() {
+        assert!(should_auto_retry_with_passthrough_tty(
+            17,
+            "requires_tty: true",
+            false,
+            true,
+            true,
+        ));
+        assert!(!should_auto_retry_with_passthrough_tty(
+            0,
+            "requires_tty: true",
+            false,
+            true,
+            true,
+        ));
+        assert!(!should_auto_retry_with_passthrough_tty(
+            17,
+            "requires_tty: true",
+            true,
+            true,
+            true,
+        ));
+        assert!(!should_auto_retry_with_passthrough_tty(
+            17,
+            "requires_tty: true",
+            false,
+            false,
+            true,
+        ));
+        assert!(!should_auto_retry_with_passthrough_tty(
+            17,
+            "requires_tty: true",
+            false,
+            true,
+            false,
+        ));
+    }
 }

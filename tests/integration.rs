@@ -98,6 +98,7 @@ fn test_guide_prints_instructions() {
     assert!(stdout.contains("Prefix commands with tpf"));
     assert!(stdout.contains("TPF_PIPE"));
     assert!(stdout.contains("--passthrough-tty"));
+    assert!(stdout.contains("automatically retry"));
     assert!(stdout.contains("tpf filter"));
     assert!(stdout.contains("tpf analyze"));
     assert!(stdout.contains("tpf recipes"));
