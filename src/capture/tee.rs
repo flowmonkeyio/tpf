@@ -1,8 +1,8 @@
-//! Raw output recovery — saves full command output to disk on failure.
+//! Raw output recovery - saves full command output to disk on failure.
 //!
 //! When a command exits non-zero, the raw (unfiltered) output is written to
-//! `~/.local/share/tpf/tee/` with a timestamp and command slug. A hint path
-//! is printed to stderr so the user can retrieve the full output.
+//! `$TPF_DATA_DIR/tee/` (or `~/.local/share/tpf/tee/`) with a timestamp and command slug.
+//! A hint path is printed to stderr so the user can retrieve the full output.
 
 use chrono::Local;
 use std::path::PathBuf;
@@ -50,7 +50,7 @@ fn write_tee_file(
     exit_code: i32,
     config: &TeeConfig,
 ) -> Option<TeeCapture> {
-    let tee_dir = dirs::home_dir()?.join(".local/share/tpf/tee");
+    let tee_dir = crate::config::tee_dir()?;
     std::fs::create_dir_all(&tee_dir).ok()?;
     #[cfg(unix)]
     {
@@ -151,7 +151,7 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    // Serialize tests that touch TPF_TEE env var to prevent parallel races
+    // Serialize tests that touch TPF_TEE* env vars to prevent parallel races
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn test_config() -> TeeConfig {
@@ -165,7 +165,7 @@ mod tests {
 
     #[test]
     fn test_disabled_via_env() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = std::env::var("TPF_TEE").ok();
         std::env::set_var("TPF_TEE", "0");
         let result = tee_and_hint(
@@ -212,25 +212,44 @@ mod tests {
 
     #[test]
     fn test_failures_with_failure() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
         let prev_tee = std::env::var("TPF_TEE").ok();
+        let prev_tee_dir = std::env::var("TPF_TEE_DIR").ok();
+        let prev_art_dir = std::env::var("TPF_ARTIFACT_DIR").ok();
         std::env::remove_var("TPF_TEE");
+        std::env::set_var("TPF_TEE_DIR", tmp.path().join("tee"));
+        std::env::set_var("TPF_ARTIFACT_DIR", tmp.path().join("artifacts"));
         let raw = "x".repeat(1000);
         let result = tee_and_hint(&raw, "test_cmd", "cargo test --lib", 1, &test_config());
         assert!(result.is_some());
         let hint = result.expect("should have hint");
         assert!(hint.hint.contains("[full output:"));
         assert!(hint.hint.contains("test_cmd"));
-        if let Some(v) = prev_tee {
-            std::env::set_var("TPF_TEE", v);
+        match prev_tee {
+            Some(v) => std::env::set_var("TPF_TEE", v),
+            None => std::env::remove_var("TPF_TEE"),
+        }
+        match prev_tee_dir {
+            Some(v) => std::env::set_var("TPF_TEE_DIR", v),
+            None => std::env::remove_var("TPF_TEE_DIR"),
+        }
+        match prev_art_dir {
+            Some(v) => std::env::set_var("TPF_ARTIFACT_DIR", v),
+            None => std::env::remove_var("TPF_ARTIFACT_DIR"),
         }
     }
 
     #[test]
     fn test_always_mode_success() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().expect("tempdir");
         let prev_tee = std::env::var("TPF_TEE").ok();
+        let prev_tee_dir = std::env::var("TPF_TEE_DIR").ok();
+        let prev_art_dir = std::env::var("TPF_ARTIFACT_DIR").ok();
         std::env::remove_var("TPF_TEE");
+        std::env::set_var("TPF_TEE_DIR", tmp.path().join("tee"));
+        std::env::set_var("TPF_ARTIFACT_DIR", tmp.path().join("artifacts"));
         let config = TeeConfig {
             mode: "always".to_string(),
             ..test_config()
@@ -238,8 +257,17 @@ mod tests {
         let raw = "x".repeat(1000);
         let result = tee_and_hint(&raw, "always_test", "cargo build", 0, &config);
         assert!(result.is_some());
-        if let Some(v) = prev_tee {
-            std::env::set_var("TPF_TEE", v);
+        match prev_tee {
+            Some(v) => std::env::set_var("TPF_TEE", v),
+            None => std::env::remove_var("TPF_TEE"),
+        }
+        match prev_tee_dir {
+            Some(v) => std::env::set_var("TPF_TEE_DIR", v),
+            None => std::env::remove_var("TPF_TEE_DIR"),
+        }
+        match prev_art_dir {
+            Some(v) => std::env::set_var("TPF_ARTIFACT_DIR", v),
+            None => std::env::remove_var("TPF_ARTIFACT_DIR"),
         }
     }
 }

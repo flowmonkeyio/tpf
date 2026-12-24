@@ -169,7 +169,7 @@ pub enum RecipeMatch<'a> {
 }
 
 fn recipes_dir() -> Option<PathBuf> {
-    Some(dirs::home_dir()?.join(".config/tpf/recipes"))
+    crate::config::recipes_dir()
 }
 
 fn raw_filter_variants<'a>(raw: &'a RawRecipe) -> Vec<(&'static str, &'a RawFilter)> {

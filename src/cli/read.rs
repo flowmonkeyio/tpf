@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 use std::fs;
 
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     file_path: String,
     offset: Option<usize>,
@@ -12,6 +13,7 @@ pub fn run(
     route: Option<String>,
     tool: Option<String>,
     verbose: bool,
+    raw_mode: bool,
 ) -> Result<()> {
     let timer = crate::tracking::TimedExecution::start();
     let config = crate::config::Config::load().unwrap_or_default();
@@ -70,45 +72,43 @@ pub fn run(
         None
     };
 
-    let (recipe_filtered, recipe_filter_type) =
-        crate::filter::registry::filter_output(&context, &rendered, &recipe_book);
-    let (filtered, filter_type) = if let (Some(store), Some(current_meta), Some(previous)) = (
-        store.as_ref(),
-        current_artifact.as_ref(),
-        previous_state.as_ref(),
-    ) {
-        match build_reread_candidate(
-            store,
-            previous,
-            &rendered,
-            start_line,
-            current_meta,
-            &recipe_filtered,
-            &recipe_filter_type,
-        ) {
-            Ok(Some(candidate)) => candidate,
-            Ok(None) => maybe_attach_detail_hint(
-                &recipe_filtered,
-                &rendered,
-                &current_meta.handle,
-                &recipe_filter_type,
-            ),
-            Err(_) => maybe_attach_detail_hint(
-                &recipe_filtered,
-                &rendered,
-                &current_meta.handle,
-                &recipe_filter_type,
-            ),
-        }
-    } else if let Some(current_meta) = current_artifact.as_ref() {
-        maybe_attach_detail_hint(
-            &recipe_filtered,
-            &rendered,
-            &current_meta.handle,
-            &recipe_filter_type,
-        )
+    let (filtered, filter_type) = if raw_mode {
+        (rendered.clone(), "passthrough:raw".to_string())
     } else {
-        (recipe_filtered, recipe_filter_type)
+        let (recipe_filtered, recipe_filter_type) =
+            crate::filter::registry::filter_output(&context, &rendered, &recipe_book);
+        if let (Some(store), Some(current_meta), Some(previous)) = (
+            store.as_ref(),
+            current_artifact.as_ref(),
+            previous_state.as_ref(),
+        ) {
+            match build_reread_candidate(
+                store,
+                previous,
+                &rendered,
+                start_line,
+                current_meta,
+                &recipe_filtered,
+                &recipe_filter_type,
+            ) {
+                Ok(Some(candidate)) => candidate,
+                Ok(None) | Err(_) => maybe_attach_detail_hint(
+                    &recipe_filtered,
+                    &rendered,
+                    &current_meta.handle,
+                    &recipe_filter_type,
+                ),
+            }
+        } else if let Some(current_meta) = current_artifact.as_ref() {
+            maybe_attach_detail_hint(
+                &recipe_filtered,
+                &rendered,
+                &current_meta.handle,
+                &recipe_filter_type,
+            )
+        } else {
+            (recipe_filtered, recipe_filter_type)
+        }
     };
 
     if !filtered.is_empty() {
@@ -118,18 +118,45 @@ pub fn run(
         }
     }
 
+    let total_file_lines = raw.split_terminator('\n').count();
+    let is_sliced = selected.len() < total_file_lines;
+    let raw_file_tokens = crate::utils::estimate_tokens(&raw);
+    let slice_tokens = crate::utils::estimate_tokens(&rendered);
+    let output_tokens = crate::utils::estimate_tokens(&filtered);
+
+    let tracker_opt = if config.tracking.enabled {
+        let db_path = config.resolve_db_path();
+        crate::tracking::Tracker::new(&db_path)
+            .ok()
+            .map(|t| t.with_history_days(config.tracking.history_days))
+    } else {
+        None
+    };
+
+    let has_recent_baseline = is_sliced
+        && tracker_opt
+            .as_ref()
+            .is_some_and(|t| t.has_recent_read_baseline(&file_path, &context));
+    let first_slice_of_file = is_sliced && !has_recent_baseline;
+    let (input_tokens, effective_filter_type) = compute_read_accounting(
+        raw_file_tokens,
+        slice_tokens,
+        output_tokens,
+        is_sliced,
+        first_slice_of_file,
+        &filter_type,
+    );
+    let saved_tokens = input_tokens.saturating_sub(output_tokens);
+    let savings_pct = if input_tokens > 0 {
+        (saved_tokens as f64 / input_tokens as f64) * 100.0
+    } else {
+        0.0
+    };
+
     if verbose {
-        let input_tokens = crate::utils::estimate_tokens(&rendered);
-        let output_tokens = crate::utils::estimate_tokens(&filtered);
-        let saved = input_tokens.saturating_sub(output_tokens);
-        let pct = if input_tokens > 0 {
-            (saved as f64 / input_tokens as f64) * 100.0
-        } else {
-            0.0
-        };
         eprintln!(
             "tpf read: {} tokens in, {} tokens out, {} saved ({:.1}%)",
-            input_tokens, output_tokens, saved, pct
+            input_tokens, output_tokens, saved_tokens, savings_pct
         );
     }
 
@@ -138,25 +165,59 @@ pub fn run(
             &context.source_cmd,
             &rendered,
             &filtered,
-            &filter_type,
+            &effective_filter_type,
             context.exit_code,
         );
     }
 
-    if config.tracking.enabled {
-        let db_path = config.resolve_db_path();
-        timer.track(
-            &db_path,
-            &build_tpf_cmd(&file_path, start_line, limit, &mode, numbered, &context),
-            &rendered,
-            &filtered,
-            &filter_type,
-            config.tracking.history_days,
-            &context,
+    if let Some(tracker) = tracker_opt {
+        let tpf_cmd = build_tpf_cmd(
+            &file_path, start_line, limit, &mode, numbered, raw_mode, &context,
         );
+        let entry = crate::tracking::RecordInput {
+            original_cmd: &context.source_cmd,
+            tpf_cmd: &tpf_cmd,
+            input_tokens,
+            output_tokens,
+            saved_tokens,
+            savings_pct,
+            exec_time_ms: timer.elapsed_ms(),
+            filter_type: &effective_filter_type,
+        };
+        let _ = tracker.record_with_context(&entry, &context);
     }
 
     Ok(())
+}
+
+fn compute_read_accounting(
+    raw_file_tokens: usize,
+    slice_tokens: usize,
+    output_tokens: usize,
+    is_sliced: bool,
+    first_slice_of_file: bool,
+    filter_type: &str,
+) -> (usize, String) {
+    if first_slice_of_file {
+        let input_tokens = raw_file_tokens.max(slice_tokens).max(output_tokens);
+        let effective_filter_type = if filter_type == "passthrough" {
+            "read:sliced".to_string()
+        } else {
+            format!("read:sliced+{}", filter_type)
+        };
+        (input_tokens, effective_filter_type)
+    } else if is_sliced {
+        let input_tokens = slice_tokens.max(output_tokens);
+        let effective_filter_type = if filter_type == "passthrough" {
+            "read:sliced-repeat".to_string()
+        } else {
+            filter_type.to_string()
+        };
+        (input_tokens, effective_filter_type)
+    } else {
+        let input_tokens = slice_tokens.max(output_tokens);
+        (input_tokens, filter_type.to_string())
+    }
 }
 
 fn build_reread_candidate(
@@ -300,6 +361,7 @@ fn build_tpf_cmd(
     limit: Option<usize>,
     mode: &str,
     numbered: bool,
+    raw_mode: bool,
     context: &crate::filter::context::FilterContext,
 ) -> String {
     let mut parts = vec!["tpf read".to_string(), crate::utils::shell_quote(file_path)];
@@ -314,6 +376,9 @@ fn build_tpf_cmd(
     }
     if numbered {
         parts.push("--numbered".to_string());
+    }
+    if raw_mode {
+        parts.push("--raw".to_string());
     }
     if context.route != "read" {
         parts.push(format!(
@@ -426,7 +491,7 @@ mod tests {
             Some("claude".to_string()),
         );
 
-        let cmd = build_tpf_cmd("/tmp/demo.md", 5, Some(10), "auto", true, &context);
+        let cmd = build_tpf_cmd("/tmp/demo.md", 5, Some(10), "auto", true, false, &context);
 
         assert!(cmd.contains("tpf read"));
         assert!(cmd.contains("--offset 5"));
@@ -450,5 +515,54 @@ mod tests {
         assert!(diff.contains("@@ line 11 @@"));
         assert!(diff.contains("-b"));
         assert!(diff.contains("+beta"));
+    }
+
+    #[test]
+    fn test_compute_read_accounting_first_slice_credits_full_file() {
+        let (input, ft) = compute_read_accounting(8000, 550, 550, true, true, "passthrough");
+        assert_eq!(input, 8000);
+        assert_eq!(ft, "read:sliced");
+    }
+
+    #[test]
+    fn test_compute_read_accounting_first_slice_with_compression_tags_both() {
+        let (input, ft) = compute_read_accounting(8000, 550, 120, true, true, "recipe:custom");
+        assert_eq!(input, 8000);
+        assert_eq!(ft, "read:sliced+recipe:custom");
+    }
+
+    #[test]
+    fn test_compute_read_accounting_first_slice_preserves_raw_provenance() {
+        let (input, ft) = compute_read_accounting(8000, 550, 550, true, true, "passthrough:raw");
+        assert_eq!(input, 8000);
+        assert_eq!(ft, "read:sliced+passthrough:raw");
+    }
+
+    #[test]
+    fn test_compute_read_accounting_repeat_slice_caps_baseline() {
+        let (input, ft) = compute_read_accounting(8000, 550, 550, true, false, "passthrough");
+        assert_eq!(input, 550);
+        assert_eq!(ft, "read:sliced-repeat");
+    }
+
+    #[test]
+    fn test_compute_read_accounting_repeat_slice_preserves_stateful_reference() {
+        let (input, ft) = compute_read_accounting(8000, 550, 15, true, false, "stateful:reference");
+        assert_eq!(input, 550);
+        assert_eq!(ft, "stateful:reference");
+    }
+
+    #[test]
+    fn test_compute_read_accounting_full_file_numbered_saves_zero() {
+        let (input, ft) = compute_read_accounting(500, 620, 620, false, false, "passthrough");
+        assert_eq!(input, 620);
+        assert_eq!(ft, "passthrough");
+    }
+
+    #[test]
+    fn test_compute_read_accounting_tiny_first_slice_never_underflows() {
+        let (input, ft) = compute_read_accounting(10, 18, 18, true, true, "passthrough");
+        assert_eq!(input, 18);
+        assert_eq!(ft, "read:sliced");
     }
 }

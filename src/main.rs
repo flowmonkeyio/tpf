@@ -1,11 +1,11 @@
-//! tpf — Token Proxy Filter
+//! tpf - Token Proxy Filter
 //!
 //! Tool-agnostic CLI proxy that minimizes LLM token consumption by filtering
 //! command output. Works with Claude Code, Gemini CLI, and Codex.
 //!
 //! Two execution paths:
-//! - **External** (`tpf <cmd>`) — direct argv, optional piping via `TPF_PIPE`
-//! - **Exec** (`tpf exec '<pipeline>'`) — full shell interpretation via `sh -c`
+//! - **External** (`tpf <cmd>`) - direct argv, optional piping via `TPF_PIPE`
+//! - **Exec** (`tpf exec '<pipeline>'`) - full shell interpretation via `sh -c`
 //!
 //! Both paths go through `process_output()` for filtering, tracking, and learn capture.
 
@@ -29,8 +29,8 @@ use std::io::IsTerminal;
 #[command(
     name = "tpf",
     version,
-    about = "Token Proxy Filter — minimize LLM token consumption",
-    after_help = "Run any command through TPF:\n  tpf git status\n  tpf cargo test\n  tpf ls -la\n  tpf read README.md --offset 120 --limit 40 --numbered\n  tpf --passthrough-tty node src/cli.js workflow run ...\n\nSupported: git, cargo, ls, eza, exa, find, tree, and first-class read exploration"
+    about = "Token Proxy Filter - minimize LLM token consumption",
+    after_help = "Run any command through TPF:\n  tpf git status\n  tpf cargo test\n  tpf ls -la\n  tpf read README.md --offset 120 --limit 40 --numbered\n  tpf --raw python3 script.py\n  tpf --passthrough-tty node src/cli.js workflow run ...\n\nSupported: git, cargo, ls, eza, exa, find, tree, and first-class read exploration"
 )]
 struct Cli {
     #[arg(short, long, global = true)]
@@ -43,6 +43,12 @@ struct Cli {
     )]
     passthrough_tty: bool,
 
+    #[arg(
+        long,
+        help = "Bypass output filtering and sampling, emitting raw output unchanged"
+    )]
+    raw: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -51,7 +57,7 @@ struct Cli {
 enum Commands {
     /// Rewrite a command for LLM hook adapters (used by hooks, not users)
     Rewrite {
-        #[arg(trailing_var_arg = true)]
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
     /// Show token savings analytics dashboard
@@ -68,7 +74,7 @@ enum Commands {
         monthly: bool,
         #[arg(
             long,
-            help = "Show all breakdowns (category, filter type, exec time, cumulative, project×tool)"
+            help = "Show all breakdowns (category, filter type, exec time, cumulative, projectxtool)"
         )]
         all: bool,
         #[arg(long, help = "Filter by LLM tool (claude/gemini/codex)")]
@@ -164,6 +170,11 @@ enum Commands {
         exit_code: i32,
         #[arg(long, help = "LLM tool for tracking (e.g. phalanx, claude)")]
         tool: Option<String>,
+        #[arg(
+            long,
+            help = "Bypass output filtering and sampling, emitting raw input unchanged"
+        )]
+        raw: bool,
     },
     /// Retrieve full content for an artifact handle
     Detail {
@@ -186,6 +197,11 @@ enum Commands {
         mode: String,
         #[arg(long, help = "Prefix output with line numbers")]
         numbered: bool,
+        #[arg(
+            long,
+            help = "Bypass recipe filtering and session reread diffing, emitting raw slice unchanged"
+        )]
+        raw: bool,
         #[arg(long, hide = true, help = "Internal route label for wrappers")]
         route: Option<String>,
         #[arg(long, hide = true, help = "LLM tool for tracking (e.g. claude, codex)")]
@@ -208,7 +224,7 @@ enum Commands {
     },
     /// Run a shell pipeline with TPF filtering and tracking
     Exec {
-        #[arg(trailing_var_arg = true, required = true)]
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         args: Vec<String>,
     },
     /// Run any command with TPF filtering and tracking
@@ -219,6 +235,7 @@ enum Commands {
 fn main() {
     let cli = Cli::parse();
     let passthrough_tty = cli.passthrough_tty;
+    let base_raw = cli.raw || std::env::var("TPF_RAW").unwrap_or_default() == "1";
 
     let result = match cli.command {
         None => cli::status::run(),
@@ -296,7 +313,17 @@ fn main() {
             kind,
             exit_code,
             tool,
-        }) => filter_stdin(source_cmd, cmd, route, kind, exit_code, tool, cli.verbose),
+            raw,
+        }) => filter_stdin(
+            source_cmd,
+            cmd,
+            route,
+            kind,
+            exit_code,
+            tool,
+            cli.verbose,
+            base_raw || raw,
+        ),
         Some(Commands::Detail { handle }) => cli::detail::run(handle),
         Some(Commands::Read {
             file_path,
@@ -304,6 +331,7 @@ fn main() {
             limit,
             mode,
             numbered,
+            raw,
             route,
             tool,
         }) => cli::read::run(
@@ -315,6 +343,7 @@ fn main() {
             route,
             tool,
             cli.verbose,
+            base_raw || raw,
         ),
         Some(Commands::Summary {
             tool,
@@ -324,8 +353,12 @@ fn main() {
         }) => run_summary(tool, project, watch, interval),
         Some(Commands::Init { tool }) => cli::setup::init(tool),
         Some(Commands::Uninstall { tool }) => cli::setup::uninstall(tool),
-        Some(Commands::Exec { args }) => execute_shell_pipeline(args, cli.verbose, passthrough_tty),
-        Some(Commands::External(args)) => execute_filtered(args, cli.verbose, passthrough_tty),
+        Some(Commands::Exec { args }) => {
+            execute_shell_pipeline(args, cli.verbose, passthrough_tty, base_raw)
+        }
+        Some(Commands::External(args)) => {
+            execute_filtered(args, cli.verbose, passthrough_tty, base_raw)
+        }
     };
 
     if let Err(e) = result {
@@ -335,11 +368,14 @@ fn main() {
 }
 
 fn handle_learn(action: Option<String>) -> Result<()> {
+    let learn_display = config::learn_dir()
+        .map(|d| d.display().to_string())
+        .unwrap_or_else(|| "~/.local/share/tpf/learn/".to_string());
     match action.as_deref() {
         Some("on") => {
             config::Config::set_learn_enabled(true)?;
             println!("Learn mode: {}", colored::Colorize::green("ON"));
-            println!("Raw command output will be saved to ~/.local/share/tpf/learn/");
+            println!("Raw command output will be saved to {}", learn_display);
             Ok(())
         }
         Some("off") => {
@@ -370,7 +406,7 @@ fn handle_learn(action: Option<String>) -> Result<()> {
             config::Config::set_learn_enabled(enabled)?;
             if enabled {
                 println!("Learn mode: {}", colored::Colorize::green("ON"));
-                println!("Raw command output will be saved to ~/.local/share/tpf/learn/");
+                println!("Raw command output will be saved to {}", learn_display);
             } else {
                 println!("Learn mode: {}", colored::Colorize::dimmed("OFF"));
             }
@@ -379,8 +415,115 @@ fn handle_learn(action: Option<String>) -> Result<()> {
     }
 }
 
+pub(crate) fn should_persist_recovery_artifact(
+    raw_stripped: &str,
+    filtered: &str,
+    filter_type: &str,
+) -> bool {
+    if raw_stripped.is_empty()
+        || filtered.trim_end_matches(['\r', '\n']) == raw_stripped.trim_end_matches(['\r', '\n'])
+    {
+        return false;
+    }
+    if filter_type == "passthrough"
+        || filter_type.starts_with("passthrough:")
+        || filter_type.ends_with(":passthrough")
+        || filter_type == "piped"
+        || filter_type == "piped:generic"
+        || filter_type == "piped:json"
+        || filter_type == "generic:light"
+    {
+        return false;
+    }
+    if matches!(
+        filter_type,
+        "generic:summary" | "generic:test" | "generic:error"
+    ) {
+        return true;
+    }
+    if filter_type == "stub" {
+        return filtered.contains("total lines, showing ");
+    }
+    if filter_type.starts_with("recipe:") {
+        return true;
+    }
+    false
+}
+
+/// Persists raw output into `ArtifactStore` when `tee_capture` did not already
+/// create an artifact and `should_persist_recovery_artifact` returns `true`.
+/// Returns `(updated_context, stdout_hint_to_append, stderr_hint_to_print)`.
+#[allow(clippy::too_many_arguments)]
+fn persist_recovery_if_needed(
+    mut context: filter::context::FilterContext,
+    raw: &str,
+    raw_stripped: &str,
+    filtered: &str,
+    filter_type: &str,
+    artifact_kind: &str,
+    existing_artifact_handle: Option<&str>,
+    max_file_size: usize,
+    verbose: bool,
+) -> (
+    filter::context::FilterContext,
+    Option<String>,
+    Option<String>,
+) {
+    if let Some(handle) = existing_artifact_handle {
+        context = context.with_artifact_metadata(handle.to_string(), None);
+        return (context, None, None);
+    }
+
+    if !should_persist_recovery_artifact(raw_stripped, filtered, filter_type) {
+        return (context, None, None);
+    }
+
+    let Some(store) = artifacts::ArtifactStore::open() else {
+        if verbose {
+            eprintln!("tpf: artifact store unavailable; skipping detail handle");
+        }
+        return (context, None, None);
+    };
+
+    let req = artifacts::StoreRequest {
+        kind: artifact_kind,
+        source_cmd: &context.source_cmd,
+        content: raw_stripped,
+        original_bytes: Some(raw.len()),
+        filter_type: Some(filter_type),
+        exit_code: Some(context.exit_code),
+        session_id: context.session_id.as_deref(),
+        parent_handle: None,
+        read_path: None,
+        read_offset: None,
+        read_limit: None,
+        read_mode: None,
+        content_hash: None,
+        max_bytes: Some(max_file_size),
+    };
+
+    match store.store_text(req) {
+        Ok(meta) => {
+            let hint = artifacts::detail_hint(&meta.handle);
+            context = context.with_artifact_metadata(meta.handle, None);
+            if filter::generic::is_json_payload(filtered) {
+                (context, None, Some(hint))
+            } else {
+                (context, Some(hint), None)
+            }
+        }
+        Err(err) => {
+            if verbose {
+                eprintln!("tpf: failed to persist recovery artifact: {:#}", err);
+            }
+            (context, None, None)
+        }
+    }
+}
+
 /// Filter arbitrary text from stdin through the recipe pipeline.
 /// Same filter cascade as command output: recipe > stub > generic fallback > passthrough.
+#[allow(clippy::too_many_arguments)]
 fn filter_stdin(
     source_cmd: Option<String>,
     legacy_cmd: Option<String>,
@@ -389,6 +532,7 @@ fn filter_stdin(
     exit_code: i32,
     tool: Option<String>,
     verbose: bool,
+    raw_mode: bool,
 ) -> Result<()> {
     use std::io::Read;
 
@@ -415,13 +559,39 @@ fn filter_stdin(
         tool.clone(),
     );
 
-    // Same cascade as process_output: recipe > stub > generic fallback > passthrough
-    let (filtered, filter_type) = filter::registry::filter_output(&context, &input, &recipe_book);
+    let (context, filtered, filter_type, stderr_hint) = if raw_mode {
+        (context, input.clone(), "passthrough:raw".to_string(), None)
+    } else {
+        let raw_stripped = utils::strip_ansi(&input);
+        let (mut filtered, filter_type) =
+            filter::registry::filter_output(&context, &input, &recipe_book);
+        let (context, stdout_hint, stderr_hint) = persist_recovery_if_needed(
+            context,
+            &input,
+            &raw_stripped,
+            &filtered,
+            &filter_type,
+            "filter",
+            None,
+            config.tee.max_file_size,
+            verbose,
+        );
+        if let Some(hint) = stdout_hint {
+            if !filtered.is_empty() && !filtered.ends_with('\n') {
+                filtered.push('\n');
+            }
+            filtered.push_str(&hint);
+        }
+        (context, filtered, filter_type, stderr_hint)
+    };
 
     // Output filtered text to stdout
     print!("{}", filtered);
     if !filtered.is_empty() && !filtered.ends_with('\n') {
         println!();
+    }
+    if let Some(hint) = stderr_hint {
+        eprintln!("{}", hint);
     }
 
     // Stats
@@ -441,11 +611,13 @@ fn filter_stdin(
         );
     }
 
-    // Track (always, same as normal path — even 0% savings for analytics)
+    // Track (always, same as normal path - even 0% savings for analytics)
     if config.tracking.enabled {
         let db_path = config.resolve_db_path();
+        let raw_flag = if raw_mode { " --raw" } else { "" };
         let tpf_cmd = format!(
-            "tpf filter --source-cmd {} --route {} --kind {} --exit-code {}",
+            "tpf filter{} --source-cmd {} --route {} --kind {} --exit-code {}",
+            raw_flag,
             utils::shell_quote(&context.source_cmd),
             utils::shell_quote(&context.route),
             utils::shell_quote(&context.content_kind),
@@ -495,7 +667,7 @@ fn run_summary(
             print!("\x1B[2J\x1B[H");
             print_summary(&filter)?;
             eprintln!(
-                "\n  refreshing every {}s — Ctrl+C to stop  ({})",
+                "\n  refreshing every {}s - Ctrl+C to stop  ({})",
                 secs,
                 chrono::Local::now().format("%H:%M:%S")
             );
@@ -771,19 +943,11 @@ fn process_output(
     config: &config::Config,
     recipe_book: &filter::recipes::RecipeBook,
     verbose: bool,
+    raw_mode: bool,
 ) -> Result<()> {
-    let mut context = result.context;
+    let context = result.context;
 
-    // When piped, keep explicit pipe intent intact. We still allow a conservative
-    // cleanup pass that strips ANSI and compacts verbose paths, but we avoid recipes
-    // and truncation-oriented fallbacks.
-    let (filtered, filter_type) = if context.piped {
-        filter::generic::filter_piped_output(&context, &result.raw)
-    } else {
-        filter::registry::filter_output(&context, &result.raw, recipe_book)
-    };
-
-    let hint = if context.exit_code != 0 {
+    let tee_hint = if !raw_mode && context.exit_code != 0 {
         capture::tee::tee_and_hint(
             &result.raw,
             &result.slug,
@@ -794,11 +958,45 @@ fn process_output(
     } else {
         None
     };
-    if let Some(ref tee_capture) = hint {
-        if let Some(handle) = tee_capture.artifact_handle.clone() {
-            context = context.with_artifact_metadata(handle, None);
+
+    let (context, filtered, filter_type, stderr_recovery_hint) = if raw_mode {
+        (
+            context,
+            result.raw.clone(),
+            "passthrough:raw".to_string(),
+            None,
+        )
+    } else {
+        // When piped, keep explicit pipe intent intact. We still allow a conservative
+        // cleanup pass that strips ANSI and compacts verbose paths, but we avoid recipes
+        // and truncation-oriented fallbacks.
+        let (mut filtered, filter_type) = if context.piped {
+            filter::generic::filter_piped_output(&context, &result.raw)
+        } else {
+            filter::registry::filter_output(&context, &result.raw, recipe_book)
+        };
+
+        let raw_stripped = utils::strip_ansi(&result.raw);
+        let existing_handle = tee_hint.as_ref().and_then(|c| c.artifact_handle.as_deref());
+        let (context, stdout_hint, stderr_hint) = persist_recovery_if_needed(
+            context,
+            &result.raw,
+            &raw_stripped,
+            &filtered,
+            &filter_type,
+            "command",
+            existing_handle,
+            config.tee.max_file_size,
+            verbose,
+        );
+        if let Some(hint) = stdout_hint {
+            if !filtered.is_empty() && !filtered.ends_with('\n') {
+                filtered.push('\n');
+            }
+            filtered.push_str(&hint);
         }
-    }
+        (context, filtered, filter_type, stderr_hint)
+    };
 
     if !filtered.is_empty() {
         print!("{}", filtered);
@@ -806,8 +1004,11 @@ fn process_output(
             println!();
         }
     }
-    if let Some(ref capture) = hint {
+    if let Some(ref capture) = tee_hint {
         eprintln!("{}", capture.hint);
+    }
+    if let Some(ref hint) = stderr_recovery_hint {
+        eprintln!("{}", hint);
     }
 
     if verbose {
@@ -828,8 +1029,6 @@ fn process_output(
     if capture::learn::is_active_with_config(config) {
         capture::learn::capture(
             &context.source_cmd,
-            // Commands and reads can now store their full content in the artifact store,
-            // but learn mode still captures the rendered text for recipe development.
             &result.raw,
             &filtered,
             &filter_type,
@@ -861,7 +1060,12 @@ fn process_output(
     Ok(())
 }
 
-fn execute_filtered(args: Vec<OsString>, verbose: bool, passthrough_tty: bool) -> Result<()> {
+fn execute_filtered(
+    args: Vec<OsString>,
+    verbose: bool,
+    passthrough_tty: bool,
+    raw_mode: bool,
+) -> Result<()> {
     let str_args: Vec<String> = args
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
@@ -914,7 +1118,7 @@ fn execute_filtered(args: Vec<OsString>, verbose: bool, passthrough_tty: bool) -
 
     let original_cmd_name = str_args[0].clone();
     let original_cmd_args = str_args[1..].to_vec();
-    let command_shape = if pipe_cmd.is_some() {
+    let command_shape = if pipe_cmd.is_some() || raw_mode {
         execution_shaping::CommandShape::passthrough(&original_cmd_name, &original_cmd_args)
     } else {
         execution_shaping::shape_external_command(
@@ -997,25 +1201,32 @@ fn execute_filtered(args: Vec<OsString>, verbose: bool, passthrough_tty: bool) -
         context = context.with_effective_command(command_shape.effective_cmd.clone(), profile);
     }
 
+    let raw_prefix = if raw_mode { "--raw " } else { "" };
     let result = ExecutionResult {
-        tpf_cmd: if pipe_cmd.is_some() {
+        tpf_cmd: if let Some(ref pipe) = pipe_cmd {
             format!(
-                "TPF_PIPE={} tpf {}",
-                utils::shell_quote(pipe_cmd.as_ref().unwrap()),
+                "TPF_PIPE={} tpf {}{}",
+                utils::shell_quote(pipe),
+                raw_prefix,
                 full_cmd
             )
         } else {
-            format!("tpf {}", full_cmd)
+            format!("tpf {}{}", raw_prefix, full_cmd)
         },
         raw: final_output,
         slug,
         context,
     };
 
-    process_output(result, timer, &config, &recipe_book, verbose)
+    process_output(result, timer, &config, &recipe_book, verbose, raw_mode)
 }
 
-fn execute_shell_pipeline(args: Vec<String>, verbose: bool, passthrough_tty: bool) -> Result<()> {
+fn execute_shell_pipeline(
+    args: Vec<String>,
+    verbose: bool,
+    passthrough_tty: bool,
+    raw_mode: bool,
+) -> Result<()> {
     let full_cmd = args.join(" ");
     if full_cmd.is_empty() {
         anyhow::bail!("No command provided");
@@ -1099,19 +1310,24 @@ fn execute_shell_pipeline(args: Vec<String>, verbose: bool, passthrough_tty: boo
         .map(|c| if c.is_alphanumeric() { c } else { '_' })
         .collect();
 
+    let raw_prefix = if raw_mode { "--raw " } else { "" };
     let result = ExecutionResult {
-        tpf_cmd: format!("tpf exec {}", utils::shell_quote(&full_cmd)),
+        tpf_cmd: format!("tpf {}exec {}", raw_prefix, utils::shell_quote(&full_cmd)),
         raw,
         slug,
         context,
     };
 
-    process_output(result, timer, &config, &recipe_book, verbose)
+    process_output(result, timer, &config, &recipe_book, verbose, raw_mode)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{output_requests_tty_retry, should_auto_retry_with_passthrough_tty};
+    use super::{
+        output_requests_tty_retry, should_auto_retry_with_passthrough_tty,
+        should_persist_recovery_artifact, Cli, Commands,
+    };
+    use clap::Parser;
 
     #[test]
     fn test_output_requests_tty_retry_machine_readable_hints() {
@@ -1169,5 +1385,113 @@ mod tests {
             true,
             false,
         ));
+    }
+
+    #[test]
+    fn test_should_persist_recovery_artifact_matrix() {
+        assert!(!should_persist_recovery_artifact("", "", "generic:summary"));
+        assert!(!should_persist_recovery_artifact(
+            "same",
+            "same",
+            "generic:summary"
+        ));
+        assert!(!should_persist_recovery_artifact(
+            "same\n",
+            "same",
+            "recipe:git-status-clean"
+        ));
+        assert!(!should_persist_recovery_artifact(
+            "raw",
+            "clean",
+            "passthrough"
+        ));
+        assert!(!should_persist_recovery_artifact(
+            "raw",
+            "clean",
+            "passthrough:json"
+        ));
+        assert!(!should_persist_recovery_artifact(
+            "raw",
+            "clean",
+            "passthrough:raw"
+        ));
+        assert!(!should_persist_recovery_artifact(
+            "raw",
+            "clean",
+            "recipe:foo:passthrough"
+        ));
+        assert!(!should_persist_recovery_artifact(
+            "raw",
+            "clean",
+            "generic:light"
+        ));
+        assert!(!should_persist_recovery_artifact(
+            "raw",
+            "clean",
+            "piped:json"
+        ));
+        assert!(should_persist_recovery_artifact(
+            "raw",
+            "sum",
+            "generic:summary"
+        ));
+        assert!(should_persist_recovery_artifact(
+            "raw",
+            "err",
+            "generic:error"
+        ));
+        assert!(should_persist_recovery_artifact(
+            "raw",
+            "tst",
+            "generic:test"
+        ));
+        assert!(should_persist_recovery_artifact(
+            "raw",
+            "... (120 total lines, showing first 100)",
+            "stub"
+        ));
+        assert!(!should_persist_recovery_artifact(
+            "raw",
+            "file_a\nfile_b",
+            "stub"
+        ));
+        assert!(should_persist_recovery_artifact(
+            "raw",
+            "cut",
+            "recipe:custom"
+        ));
+    }
+
+    #[test]
+    fn test_cli_raw_flag_does_not_steal_child_or_rewrite_raw_args() {
+        let top_raw = Cli::try_parse_from(["tpf", "--raw", "python3", "script.py"])
+            .expect("parse tpf --raw python3");
+        assert!(top_raw.raw);
+        match top_raw.command {
+            Some(Commands::External(args)) => {
+                assert_eq!(args, vec!["python3", "script.py"]);
+            }
+            _ => panic!("expected External"),
+        }
+
+        let child_raw =
+            Cli::try_parse_from(["tpf", "git", "diff", "--raw"]).expect("parse tpf git diff --raw");
+        assert!(!child_raw.raw);
+        match child_raw.command {
+            Some(Commands::External(args)) => {
+                assert_eq!(args, vec!["git", "diff", "--raw"]);
+            }
+            _ => panic!("expected External"),
+        }
+
+        let rewrite_raw = Cli::try_parse_from(["tpf", "rewrite", "git", "diff", "--raw"])
+            .expect("parse tpf rewrite git diff --raw");
+        assert!(!rewrite_raw.raw);
+        match rewrite_raw.command {
+            Some(Commands::Rewrite { args }) => {
+                assert_eq!(args, vec!["git", "diff", "--raw"]);
+            }
+            _ => panic!("expected Rewrite"),
+        }
     }
 }

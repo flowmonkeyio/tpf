@@ -209,9 +209,8 @@ fn run_ai_suggest(
             format!("{}.toml", slug.trim_matches('-'))
         };
 
-        let recipes_dir = dirs::home_dir()
-            .ok_or_else(|| anyhow::anyhow!("no home dir"))?
-            .join(".config/tpf/recipes");
+        let recipes_dir = crate::config::recipes_dir()
+            .ok_or_else(|| anyhow::anyhow!("Cannot determine TPF recipes directory"))?;
         std::fs::create_dir_all(&recipes_dir).context("Failed to create recipes directory")?;
 
         let filepath = recipes_dir.join(&filename);

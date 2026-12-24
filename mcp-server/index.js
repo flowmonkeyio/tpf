@@ -23,7 +23,7 @@ const TPF_PATH =
         stdio: ['ignore', 'pipe', 'ignore'],
       }).trim();
     } catch {}
-    const home = process.env.HOME || '';
+    const home = process.env.TPF_HOME || process.env.HOME || '';
     try {
       if (statSync(`${home}/.cargo/bin/tpf`).isFile()) return `${home}/.cargo/bin/tpf`;
     } catch {}
@@ -61,7 +61,7 @@ function readThroughTpf(filePath, options = {}) {
     '--route',
     options.route || 'mcp-read',
     '--tool',
-    'claude',
+    process.env.TPF_LLM_TOOL || 'claude',
     '--numbered',
   ];
   if (typeof options.offset === 'number') {
@@ -133,7 +133,7 @@ function filterThroughTpf(content, cmd = 'read') {
         '--kind',
         kindForCommand(cmd),
         '--tool',
-        'claude',
+        process.env.TPF_LLM_TOOL || 'claude',
       ],
       { input: content, env: tpfEnv() }
     );

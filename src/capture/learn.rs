@@ -13,7 +13,7 @@ use crate::utils::estimate_tokens;
 const MAX_RAW_FILES: usize = 10;
 
 fn learn_dir() -> Option<PathBuf> {
-    Some(dirs::home_dir()?.join(".local/share/tpf/learn"))
+    crate::config::learn_dir()
 }
 
 /// Derive a directory name from a command: "git status" → "git_status", "git log --stat -3" → "git_log"

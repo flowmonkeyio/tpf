@@ -29,10 +29,16 @@ pub fn truncate(s: &str, max_len: usize) -> String {
 }
 
 pub fn execute_command(cmd: &str, args: &[&str]) -> Result<(String, String, i32)> {
-    let output = Command::new(cmd)
+    let child = Command::new(cmd)
         .args(args)
-        .output()
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .with_context(|| format!("Failed to execute: {} {:?}", cmd, args))?;
+    let output = child
+        .wait_with_output()
+        .with_context(|| format!("Failed to wait on: {} {:?}", cmd, args))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -58,6 +64,7 @@ pub fn estimate_tokens(text: &str) -> usize {
 pub fn resolve_project_root() -> String {
     if let Ok(output) = Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
+        .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
     {
@@ -82,6 +89,7 @@ pub fn resolve_git_root_for_path(path: &str) -> Option<String> {
     let output = Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(path)
+        .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;

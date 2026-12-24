@@ -2,6 +2,7 @@
 
 use lazy_static::lazy_static;
 use regex::Regex;
+use serde::de::IgnoredAny;
 
 use super::context::FilterContext;
 use crate::utils::{estimate_tokens, strip_ansi};
@@ -33,9 +34,41 @@ enum CompressionTier {
     Aggressive,
 }
 
+/// Returns `true` when `text` (after ANSI stripping) is either:
+/// - a single valid JSON object (`{...}`) or array (`[...]`), or
+/// - NDJSON with at least 2 non-empty lines where every non-empty line is a
+///   valid JSON object or array.
+///
+/// Uses `serde::de::IgnoredAny` so validation allocates no DOM tree.
+pub fn is_json_payload(text: &str) -> bool {
+    let cleaned = strip_ansi(text);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let is_delimited = (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'));
+    if is_delimited && serde_json::from_str::<IgnoredAny>(trimmed).is_ok() {
+        return true;
+    }
+
+    let mut non_empty_count = 0usize;
+    for line in trimmed.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let delimited = (line.starts_with('{') && line.ends_with('}'))
+            || (line.starts_with('[') && line.ends_with(']'));
+        if !delimited || serde_json::from_str::<IgnoredAny>(line).is_err() {
+            return false;
+        }
+        non_empty_count += 1;
+    }
+
+    non_empty_count >= 2
+}
+
 pub fn filter_output(context: &FilterContext, output: &str) -> Option<(String, String)> {
     let baseline = strip_ansi(output);
-    if baseline.is_empty() || context.content_kind == "read" {
+    if baseline.is_empty() || context.content_kind == "read" || is_json_payload(&baseline) {
         return None;
     }
 
@@ -69,6 +102,9 @@ pub fn filter_piped_output(context: &FilterContext, output: &str) -> (String, St
     let baseline = strip_ansi(output);
     if baseline.is_empty() || context.content_kind == "read" {
         return (baseline, "piped".to_string());
+    }
+    if is_json_payload(&baseline) {
+        return (baseline, "piped:json".to_string());
     }
 
     let candidate = normalize_text(&baseline, context, true);
@@ -239,13 +275,23 @@ fn compact_paths(text: &str, context: &FilterContext) -> String {
         }
         Some(value)
     };
-    let home_prefix = dirs::home_dir().map(|path| {
-        let mut value = path.to_string_lossy().into_owned();
-        if !value.ends_with('/') {
-            value.push('/');
+
+    let mut home_prefixes: Vec<String> = Vec::with_capacity(2);
+    for candidate in [crate::config::tpf_home_dir(), dirs::home_dir()]
+        .into_iter()
+        .flatten()
+    {
+        let mut value = candidate.to_string_lossy().into_owned();
+        if !value.is_empty() && value != "/" {
+            if !value.ends_with('/') {
+                value.push('/');
+            }
+            if !home_prefixes.contains(&value) {
+                home_prefixes.push(value);
+            }
         }
-        value
-    });
+    }
+    home_prefixes.sort_by_key(|a| std::cmp::Reverse(a.len()));
 
     text.lines()
         .map(|line| {
@@ -253,7 +299,7 @@ fn compact_paths(text: &str, context: &FilterContext) -> String {
             if let Some(prefix) = project_prefix.as_ref() {
                 compacted = compacted.replace(prefix, "");
             }
-            if let Some(prefix) = home_prefix.as_ref() {
+            for prefix in &home_prefixes {
                 compacted = compacted.replace(prefix, "~/");
             }
             compacted
@@ -447,5 +493,30 @@ mod tests {
     fn test_dedup_consecutive_lines_collapses_runs() {
         let text = "warn\nwarn\nwarn\nok\n";
         assert_eq!(dedup_consecutive_lines(text), "warn (x3)\nok");
+    }
+
+    #[test]
+    fn test_is_json_payload_detects_object_array_and_ndjson() {
+        assert!(is_json_payload("{\"ok\": true, \"error_count\": 0}"));
+        assert!(is_json_payload("  [\n  {\"a\": 1},\n  {\"a\": 2}\n]  "));
+        assert!(is_json_payload("{\"i\":1}\n{\"i\":2}\n"));
+        assert!(!is_json_payload(""));
+        assert!(!is_json_payload("plain text\nline 2"));
+        assert!(!is_json_payload("{not valid json}"));
+        assert!(!is_json_payload("{\"i\":1}\nnot-json\n"));
+        assert!(is_json_payload("\x1b[32m{\"ok\":true}\x1b[0m"));
+    }
+
+    #[test]
+    fn test_generic_filter_passes_pretty_json_with_error_keys() {
+        let items: Vec<String> = (0..25)
+            .map(|i| format!("  {{\"id\": {}, \"error_count\": 0, \"warnings\": []}}", i))
+            .collect();
+        let json = format!(
+            "{{\n\"errors\": [],\n\"items\": [\n{}\n]\n}}",
+            items.join(",\n")
+        );
+        let context = ctx("python3 emit.py", Some("generic"), 0);
+        assert!(filter_output(&context, &json).is_none());
     }
 }

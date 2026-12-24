@@ -109,8 +109,15 @@ pub fn filter_output(
         Classification::Supported { ref category } => {
             (apply_filter(category, stub_cmd, output), "stub".to_string())
         }
-        _ => generic::filter_output(context, output)
-            .unwrap_or_else(|| (strip_ansi(output), "passthrough".to_string())),
+        _ => generic::filter_output(context, output).unwrap_or_else(|| {
+            let cleaned = strip_ansi(output);
+            let ft = if generic::is_json_payload(&cleaned) {
+                "passthrough:json"
+            } else {
+                "passthrough"
+            };
+            (cleaned, ft.to_string())
+        }),
     }
 }
 
