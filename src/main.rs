@@ -28,7 +28,7 @@ use std::io::IsTerminal;
 #[derive(Parser)]
 #[command(
     name = "tpf",
-    version,
+    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("TPF_BUILD_SHA"), ")"),
     about = "Token Proxy Filter - minimize LLM token consumption",
     after_help = "Run any command through TPF:\n  tpf git status\n  tpf cargo test\n  tpf ls -la\n  tpf read README.md --offset 120 --limit 40 --numbered\n  tpf --raw python3 script.py\n  tpf --passthrough-tty node src/cli.js workflow run ...\n\nSupported: git, cargo, ls, eza, exa, find, tree, and first-class read exploration"
 )]

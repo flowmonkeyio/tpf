@@ -336,6 +336,8 @@ impl Tracker {
 
         conn.execute_batch("PRAGMA journal_mode=WAL;")
             .context("Failed to set WAL mode")?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")
+            .context("Failed to set busy_timeout")?;
 
         // Schema versioning: only run migrations that haven't been applied
         let version: i32 = conn
@@ -2060,6 +2062,19 @@ mod tests {
             "expected ~89.2% volume-weighted savings, got {:.1}%",
             pct
         );
+        std::fs::remove_file(&db_path).ok();
+    }
+
+    #[test]
+    fn test_busy_timeout_configured() {
+        let db_path = temp_db();
+        let tracker = Tracker::new(&db_path).expect("should create tracker");
+        let timeout: i64 = tracker
+            .conn
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .expect("should query busy_timeout");
+        assert_eq!(timeout, 5000);
+        drop(tracker);
         std::fs::remove_file(&db_path).ok();
     }
 }
