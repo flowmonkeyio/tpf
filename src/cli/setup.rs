@@ -148,7 +148,7 @@ impl Tool {
     }
 
     fn config_dir(&self) -> Option<PathBuf> {
-        dirs::home_dir().map(|h| match self {
+        crate::config::tpf_home_dir().map(|h| match self {
             Tool::Claude => h.join(".claude"),
             Tool::Gemini => h.join(".gemini"),
             Tool::Codex => h.join(".codex"),
@@ -350,7 +350,7 @@ fn remove_hook_from_settings(settings_path: &Path, event_name: &str) -> Result<b
 }
 
 fn setup_claude() -> Result<String> {
-    let home = dirs::home_dir().context("Cannot determine home directory")?;
+    let home = crate::config::tpf_home_dir().context("Cannot determine home directory")?;
     let hooks_dir = home.join(".claude").join("hooks");
     let script_path = hooks_dir.join("tpf-rewrite.sh");
     let settings_path = home.join(".claude").join("settings.json");
@@ -390,7 +390,7 @@ fn setup_claude() -> Result<String> {
 }
 
 fn setup_gemini() -> Result<String> {
-    let home = dirs::home_dir().context("Cannot determine home directory")?;
+    let home = crate::config::tpf_home_dir().context("Cannot determine home directory")?;
     let hooks_dir = home.join(".gemini").join("hooks");
     let script_path = hooks_dir.join("tpf-rewrite.sh");
     let settings_path = home.join(".gemini").join("settings.json");
@@ -440,8 +440,8 @@ const CODEX_SANDBOX_MARKER_END: &str = "# [tpf:sandbox-end]";
 /// Get the TPF data directory path as a string for writable_roots.
 /// Must match the path used by config.rs::default_db_path().
 fn tpf_data_dir_string() -> Result<String> {
-    let home = dirs::home_dir().context("Cannot determine home directory")?;
-    Ok(home.join(".local/share/tpf").to_string_lossy().into_owned())
+    let data_dir = crate::config::tpf_data_dir().context("Cannot determine TPF data directory")?;
+    Ok(data_dir.to_string_lossy().into_owned())
 }
 
 /// Add TPF's data directory to Codex sandbox writable_roots in config.toml.
@@ -540,7 +540,7 @@ fn remove_codex_sandbox_roots(config_path: &Path) -> Result<Option<String>> {
 }
 
 fn setup_codex() -> Result<String> {
-    let home = dirs::home_dir().context("Cannot determine home directory")?;
+    let home = crate::config::tpf_home_dir().context("Cannot determine home directory")?;
     let codex_dir = home.join(".codex");
     let agents_path = codex_dir.join("AGENTS.md");
     let config_path = codex_dir.join("config.toml");
@@ -586,7 +586,7 @@ fn setup_codex() -> Result<String> {
 }
 
 fn uninstall_codex() -> Result<String> {
-    let home = dirs::home_dir().context("Cannot determine home directory")?;
+    let home = crate::config::tpf_home_dir().context("Cannot determine home directory")?;
     let codex_dir = home.join(".codex");
     let agents_path = codex_dir.join("AGENTS.md");
     let config_path = codex_dir.join("config.toml");
@@ -656,7 +656,7 @@ fn uninstall_codex() -> Result<String> {
 }
 
 fn uninstall_claude() -> Result<String> {
-    let home = dirs::home_dir().context("Cannot determine home directory")?;
+    let home = crate::config::tpf_home_dir().context("Cannot determine home directory")?;
     let script_path = home.join(".claude").join("hooks").join("tpf-rewrite.sh");
     let settings_path = home.join(".claude").join("settings.json");
     let mut result = String::new();
@@ -683,7 +683,7 @@ fn uninstall_claude() -> Result<String> {
 }
 
 fn uninstall_gemini() -> Result<String> {
-    let home = dirs::home_dir().context("Cannot determine home directory")?;
+    let home = crate::config::tpf_home_dir().context("Cannot determine home directory")?;
     let script_path = home.join(".gemini").join("hooks").join("tpf-rewrite.sh");
     let settings_path = home.join(".gemini").join("settings.json");
     let mut result = String::new();
@@ -710,7 +710,7 @@ fn uninstall_gemini() -> Result<String> {
 }
 
 fn setup_copilot() -> Result<String> {
-    let home = dirs::home_dir().context("Cannot determine home directory")?;
+    let home = crate::config::tpf_home_dir().context("Cannot determine home directory")?;
     let instructions_dir = home.join(".copilot").join("instructions");
     let instructions_path = instructions_dir.join("tpf.md");
 
@@ -740,7 +740,7 @@ fn setup_copilot() -> Result<String> {
 }
 
 fn uninstall_copilot() -> Result<String> {
-    let home = dirs::home_dir().context("Cannot determine home directory")?;
+    let home = crate::config::tpf_home_dir().context("Cannot determine home directory")?;
     let instructions_path = home.join(".copilot").join("instructions").join("tpf.md");
 
     if !instructions_path.exists() {
@@ -754,8 +754,8 @@ fn uninstall_copilot() -> Result<String> {
 }
 
 fn setup_recipes_dir() {
-    let dir = match dirs::home_dir() {
-        Some(h) => h.join(".config/tpf/recipes"),
+    let dir = match crate::config::recipes_dir() {
+        Some(d) => d,
         None => return,
     };
     if let Err(e) = fs::create_dir_all(&dir) {

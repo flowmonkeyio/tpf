@@ -7,8 +7,9 @@ fn tpf_bin() -> Command {
         "TPF_DB_PATH",
         std::env::temp_dir().join("tpf_integration_test.db"),
     );
-    // Clear TPF_PIPE to prevent leakage from parent environment
+    // Clear TPF_PIPE / TPF_RAW to prevent leakage from parent environment
     cmd.env_remove("TPF_PIPE");
+    cmd.env_remove("TPF_RAW");
     cmd
 }
 
@@ -99,6 +100,8 @@ fn test_guide_prints_instructions() {
     assert!(stdout.contains("TPF_PIPE"));
     assert!(stdout.contains("--passthrough-tty"));
     assert!(stdout.contains("automatically retry"));
+    assert!(stdout.contains("--raw"));
+    assert!(stdout.contains("TPF_HOME"));
     assert!(stdout.contains("tpf filter"));
     assert!(stdout.contains("tpf analyze"));
     assert!(stdout.contains("tpf recipes"));
@@ -142,9 +145,12 @@ fn test_filter_stdin_source_cmd_tracks_metadata() {
 
     let tmp = tempdir().expect("should create tempdir");
     let db_path = tmp.path().join("phase0.db");
+    let art_dir = tmp.path().join("artifacts");
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_tpf"))
         .env("TPF_DB_PATH", &db_path)
+        .env("TPF_ARTIFACT_DIR", &art_dir)
+        .env_remove("TPF_RAW")
         .args([
             "filter",
             "--source-cmd",
@@ -205,11 +211,14 @@ fn test_read_tracks_read_metadata_and_numbers_lines() {
 
     let tmp = tempdir().expect("should create tempdir");
     let db_path = tmp.path().join("read.db");
+    let art_dir = tmp.path().join("artifacts");
     let file_path = tmp.path().join("notes.md");
     std::fs::write(&file_path, "alpha\nbeta\n\ngamma\n").expect("should write file");
 
     let output = Command::new(env!("CARGO_BIN_EXE_tpf"))
         .env("TPF_DB_PATH", &db_path)
+        .env("TPF_ARTIFACT_DIR", &art_dir)
+        .env_remove("TPF_RAW")
         .args([
             "read",
             file_path.to_str().expect("utf8 path"),
@@ -275,6 +284,7 @@ fn test_detail_reads_back_full_slice_from_handle() {
         .env("TPF_DB_PATH", &db_path)
         .env("TPF_ARTIFACT_DIR", &artifact_dir)
         .env("TPF_SESSION_ID", "detail-session")
+        .env_remove("TPF_RAW")
         .args([
             "read",
             file_path.to_str().expect("utf8 path"),
@@ -291,6 +301,7 @@ fn test_detail_reads_back_full_slice_from_handle() {
         .env("TPF_DB_PATH", &db_path)
         .env("TPF_ARTIFACT_DIR", &artifact_dir)
         .env("TPF_SESSION_ID", "detail-session")
+        .env_remove("TPF_RAW")
         .args([
             "read",
             file_path.to_str().expect("utf8 path"),
@@ -398,6 +409,7 @@ fn test_repeated_read_in_same_session_returns_reference_then_diff() {
         .env("TPF_DB_PATH", &db_path)
         .env("TPF_ARTIFACT_DIR", &artifact_dir)
         .env("TPF_SESSION_ID", "session-a")
+        .env_remove("TPF_RAW")
         .args([
             "read",
             file_path.to_str().expect("utf8 path"),
@@ -416,6 +428,7 @@ fn test_repeated_read_in_same_session_returns_reference_then_diff() {
         .env("TPF_DB_PATH", &db_path)
         .env("TPF_ARTIFACT_DIR", &artifact_dir)
         .env("TPF_SESSION_ID", "session-a")
+        .env_remove("TPF_RAW")
         .args([
             "read",
             file_path.to_str().expect("utf8 path"),
@@ -438,6 +451,7 @@ fn test_repeated_read_in_same_session_returns_reference_then_diff() {
         .env("TPF_DB_PATH", &db_path)
         .env("TPF_ARTIFACT_DIR", &artifact_dir)
         .env("TPF_SESSION_ID", "session-a")
+        .env_remove("TPF_RAW")
         .args([
             "read",
             file_path.to_str().expect("utf8 path"),
@@ -476,6 +490,7 @@ fn test_execution_shaping_tracks_effective_git_status_command() {
     let init = Command::new("git")
         .args(["init", "--quiet"])
         .current_dir(&repo)
+        .env("HOME", tmp.path())
         .output()
         .expect("git init should run");
     assert!(init.status.success());
@@ -483,8 +498,11 @@ fn test_execution_shaping_tracks_effective_git_status_command() {
     std::fs::write(repo.join("notes.txt"), "hello\n").expect("should write file");
 
     let output = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("HOME", tmp.path())
         .env("TPF_DB_PATH", &db_path)
         .env("TPF_CONFIG_PATH", &config_path)
+        .env("TPF_RECIPES_DIR", tmp.path().join("empty_recipes"))
+        .env_remove("TPF_RAW")
         .current_dir(&repo)
         .args(["git", "status"])
         .output()
@@ -530,6 +548,7 @@ fn test_execution_shaping_is_disabled_without_profile_config() {
     let init = Command::new("git")
         .args(["init", "--quiet"])
         .current_dir(&repo)
+        .env("HOME", tmp.path())
         .output()
         .expect("git init should run");
     assert!(init.status.success());
@@ -537,8 +556,10 @@ fn test_execution_shaping_is_disabled_without_profile_config() {
     std::fs::write(repo.join("notes.txt"), "hello\n").expect("should write file");
 
     let output = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("HOME", tmp.path())
         .env("TPF_DB_PATH", &db_path)
         .env("TPF_CONFIG_PATH", &config_path)
+        .env_remove("TPF_RAW")
         .current_dir(&repo)
         .args(["git", "status"])
         .output()
@@ -665,7 +686,12 @@ fn test_gain_empty_or_summary() {
 
 #[test]
 fn test_init_runs() {
-    let output = tpf_bin().arg("init").output().expect("should run");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let output = tpf_bin()
+        .env("TPF_HOME", tmp.path())
+        .arg("init")
+        .output()
+        .expect("should run");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("tpf init"));
@@ -673,8 +699,669 @@ fn test_init_runs() {
 
 #[test]
 fn test_uninstall_runs() {
-    let output = tpf_bin().arg("uninstall").output().expect("should run");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let output = tpf_bin()
+        .env("TPF_HOME", tmp.path())
+        .arg("uninstall")
+        .output()
+        .expect("should run");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("tpf uninstall"));
+}
+
+// ---------------------------------------------------------------------------
+// Issue 1: Sampled stdout emits detail handle + JSON autodetect + --raw guard
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_exit_zero_summary_persists_artifact_and_detail_recovers_all_lines() {
+    use rusqlite::Connection;
+    use tempfile::tempdir;
+
+    let tmp = tempdir().expect("tempdir");
+    let cfg_dir = tmp.path().join("cfg");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&cfg_dir).expect("cfg");
+    std::fs::create_dir_all(&data_dir).expect("data");
+
+    let script = tmp.path().join("emit151.sh");
+    let lines: String = (1..=151)
+        .map(|i| format!("echo \"line-{:03} payload alpha beta gamma delta\"", i))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&script, format!("#!/bin/sh\n{}\n", lines)).expect("write script");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("TPF_CONFIG_DIR", &cfg_dir)
+        .env("TPF_DATA_DIR", &data_dir)
+        .env_remove("TPF_DB_PATH")
+        .env_remove("TPF_ARTIFACT_DIR")
+        .env_remove("TPF_PIPE")
+        .env_remove("TPF_RAW")
+        .args(["sh", script.to_str().expect("utf8")])
+        .output()
+        .expect("run tpf");
+    assert!(out.status.success());
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("151 total lines"), "stdout: {}", stdout);
+    let handle = extract_detail_handle(&stdout)
+        .unwrap_or_else(|| panic!("expected detail handle on sampled stdout, got:\n{}", stdout));
+
+    let detail = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("TPF_DATA_DIR", &data_dir)
+        .env_remove("TPF_ARTIFACT_DIR")
+        .args(["detail", &handle])
+        .output()
+        .expect("run tpf detail");
+    assert!(detail.status.success());
+    let detail_stdout = String::from_utf8_lossy(&detail.stdout);
+    assert!(detail_stdout.contains("line-001 payload"));
+    assert!(detail_stdout.contains("line-075 payload"));
+    assert!(detail_stdout.contains("line-151 payload"));
+    assert_eq!(detail_stdout.lines().count(), 151);
+
+    let conn = Connection::open(data_dir.join("tracking.db")).expect("open db");
+    let (ft, art_id): (String, String) = conn
+        .query_row(
+            "SELECT filter_type, artifact_id FROM commands LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("query tracked row");
+    assert_eq!(ft, "generic:summary");
+    assert_eq!(art_id, handle);
+}
+
+#[test]
+fn test_large_pretty_json_with_error_keys_passes_through_valid() {
+    use rusqlite::Connection;
+    use tempfile::tempdir;
+
+    let tmp = tempdir().expect("tempdir");
+    let cfg_dir = tmp.path().join("cfg");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&cfg_dir).expect("cfg");
+    std::fs::create_dir_all(&data_dir).expect("data");
+
+    let items: Vec<serde_json::Value> = (0..35)
+        .map(|i| {
+            serde_json::json!({
+                "id": i,
+                "error_count": 0,
+                "warnings": [],
+                "nested": { "status": "ok" }
+            })
+        })
+        .collect();
+    let payload = serde_json::to_string_pretty(&serde_json::json!({
+        "errors": [],
+        "items": items
+    }))
+    .expect("serialize json");
+    assert!(payload.lines().count() > 150);
+    let json_file = tmp.path().join("payload.json");
+    std::fs::write(&json_file, &payload).expect("write json");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("TPF_CONFIG_DIR", &cfg_dir)
+        .env("TPF_DATA_DIR", &data_dir)
+        .env_remove("TPF_DB_PATH")
+        .env_remove("TPF_PIPE")
+        .env_remove("TPF_RAW")
+        .args([
+            "sh",
+            "-c",
+            &format!("cat '{}'", json_file.to_str().expect("utf8")),
+        ])
+        .output()
+        .expect("run tpf");
+    assert!(out.status.success());
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&stdout).expect("stdout must stay valid JSON");
+    assert_eq!(parsed["items"].as_array().expect("items array").len(), 35);
+
+    let conn = Connection::open(data_dir.join("tracking.db")).expect("open db");
+    let ft: String = conn
+        .query_row("SELECT filter_type FROM commands LIMIT 1", [], |r| r.get(0))
+        .expect("query filter_type");
+    assert_eq!(ft, "passthrough:json");
+}
+
+#[test]
+fn test_large_ndjson_passes_through_intact() {
+    use tempfile::tempdir;
+
+    let tmp = tempdir().expect("tempdir");
+    let cfg_dir = tmp.path().join("cfg");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&cfg_dir).expect("cfg");
+    std::fs::create_dir_all(&data_dir).expect("data");
+
+    let ndjson: String = (0..50)
+        .map(|i| format!("{{\"row\":{},\"error_count\":0,\"msg\":\"payload\"}}", i))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let ndjson_file = tmp.path().join("rows.jsonl");
+    std::fs::write(&ndjson_file, format!("{}\n", ndjson)).expect("write ndjson");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("TPF_CONFIG_DIR", &cfg_dir)
+        .env("TPF_DATA_DIR", &data_dir)
+        .env_remove("TPF_DB_PATH")
+        .env_remove("TPF_PIPE")
+        .env_remove("TPF_RAW")
+        .args([
+            "sh",
+            "-c",
+            &format!("cat '{}'", ndjson_file.to_str().expect("utf8")),
+        ])
+        .output()
+        .expect("run tpf");
+    assert!(out.status.success());
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 50);
+    for line in lines {
+        let _: serde_json::Value = serde_json::from_str(line).expect("valid ndjson row");
+    }
+}
+
+#[test]
+fn test_raw_flag_and_tpf_raw_env_bypass_filtering_and_preserve_child_raw_flag() {
+    use rusqlite::Connection;
+    use tempfile::tempdir;
+
+    let tmp = tempdir().expect("tempdir");
+    let cfg_dir = tmp.path().join("cfg");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&cfg_dir).expect("cfg");
+    std::fs::create_dir_all(&data_dir).expect("data");
+
+    let script = tmp.path().join("emit100.sh");
+    let lines: String = (1..=100)
+        .map(|i| format!("echo \"raw-line-{:03} alpha beta gamma delta epsilon\"", i))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&script, format!("#!/bin/sh\n{}\n", lines)).expect("write script");
+
+    // 1. `tpf --raw sh emit100.sh` emits all 100 lines with no truncation
+    let out = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("TPF_CONFIG_DIR", &cfg_dir)
+        .env("TPF_DATA_DIR", &data_dir)
+        .env_remove("TPF_DB_PATH")
+        .env_remove("TPF_PIPE")
+        .env_remove("TPF_RAW")
+        .args(["--raw", "sh", script.to_str().expect("utf8")])
+        .output()
+        .expect("run tpf --raw");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.lines().count(), 100);
+    assert!(extract_detail_handle(&stdout).is_none());
+
+    // 2. `TPF_RAW=1` env var also bypasses sampling
+    let out_env = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("TPF_CONFIG_DIR", &cfg_dir)
+        .env("TPF_DATA_DIR", &data_dir)
+        .env("TPF_RAW", "1")
+        .env_remove("TPF_DB_PATH")
+        .env_remove("TPF_PIPE")
+        .args(["sh", script.to_str().expect("utf8")])
+        .output()
+        .expect("run TPF_RAW=1");
+    assert!(out_env.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out_env.stdout).lines().count(),
+        100
+    );
+
+    // 3. `tpf echo --raw` forwards `--raw` to child command untouched
+    let child_raw = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("TPF_CONFIG_DIR", &cfg_dir)
+        .env("TPF_DATA_DIR", &data_dir)
+        .env_remove("TPF_DB_PATH")
+        .env_remove("TPF_RAW")
+        .args(["echo", "--raw"])
+        .output()
+        .expect("run tpf echo --raw");
+    assert!(child_raw.status.success());
+    assert_eq!(String::from_utf8_lossy(&child_raw.stdout).trim(), "--raw");
+
+    // 4. `tpf rewrite git diff --raw` preserves `--raw` in rewritten command
+    let rewrite_raw = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("TPF_CONFIG_DIR", &cfg_dir)
+        .env("TPF_DATA_DIR", &data_dir)
+        .args(["rewrite", "git", "diff", "--raw"])
+        .output()
+        .expect("run tpf rewrite git diff --raw");
+    assert!(rewrite_raw.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&rewrite_raw.stdout).trim(),
+        "tpf git diff --raw"
+    );
+
+    let conn = Connection::open(data_dir.join("tracking.db")).expect("open db");
+    let ft: String = conn
+        .query_row(
+            "SELECT filter_type FROM commands ORDER BY id ASC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("query filter_type");
+    assert_eq!(ft, "passthrough:raw");
+}
+
+// ---------------------------------------------------------------------------
+// Issue 2: Child stdin / heredocs forwarded across direct, exec, and TPF_PIPE
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_stdin_forwarded_direct_exec_and_tpf_pipe() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use tempfile::tempdir;
+
+    let tmp = tempdir().expect("tempdir");
+    let cfg_dir = tmp.path().join("cfg");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&cfg_dir).expect("cfg");
+    std::fs::create_dir_all(&data_dir).expect("data");
+
+    // 1. Direct command (`tpf sh -c 'cat'`)
+    let mut direct = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("TPF_CONFIG_DIR", &cfg_dir)
+        .env("TPF_DATA_DIR", &data_dir)
+        .env_remove("TPF_DB_PATH")
+        .env_remove("TPF_PIPE")
+        .env_remove("TPF_RAW")
+        .args(["sh", "-c", "cat"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn direct");
+    direct
+        .stdin
+        .take()
+        .expect("stdin pipe")
+        .write_all(b"{\"a\":1}\n")
+        .expect("write stdin");
+    let out = direct.wait_with_output().expect("wait direct");
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "{\"a\":1}\n");
+
+    // 2. `tpf exec 'cat | tr a-z A-Z'`
+    let mut exec_child = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("TPF_CONFIG_DIR", &cfg_dir)
+        .env("TPF_DATA_DIR", &data_dir)
+        .env_remove("TPF_DB_PATH")
+        .env_remove("TPF_PIPE")
+        .env_remove("TPF_RAW")
+        .args(["exec", "cat | tr a-z A-Z"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn exec");
+    exec_child
+        .stdin
+        .take()
+        .expect("stdin pipe")
+        .write_all(b"hello stdin\n")
+        .expect("write stdin");
+    let out = exec_child.wait_with_output().expect("wait exec");
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "HELLO STDIN\n");
+
+    // 3. `TPF_PIPE='tr a-z A-Z' tpf sh -c 'cat'`
+    let mut pipe_child = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("TPF_CONFIG_DIR", &cfg_dir)
+        .env("TPF_DATA_DIR", &data_dir)
+        .env("TPF_PIPE", "tr a-z A-Z")
+        .env_remove("TPF_DB_PATH")
+        .env_remove("TPF_RAW")
+        .args(["sh", "-c", "cat"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn pipe");
+    pipe_child
+        .stdin
+        .take()
+        .expect("stdin pipe")
+        .write_all(b"piped stdin\n")
+        .expect("write stdin");
+    let out = pipe_child.wait_with_output().expect("wait pipe");
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "PIPED STDIN\n");
+}
+
+// ---------------------------------------------------------------------------
+// Issue 3: Capped full-file baseline accounting for `tpf read`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_read_first_slice_credits_full_file_and_second_slice_caps_baseline() {
+    use rusqlite::Connection;
+    use tempfile::tempdir;
+
+    let tmp = tempdir().expect("tempdir");
+    let cfg_dir = tmp.path().join("cfg");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&cfg_dir).expect("cfg");
+    std::fs::create_dir_all(&data_dir).expect("data");
+
+    let file_path = tmp.path().join("excavate.py");
+    let content = (1..=200)
+        .map(|i| {
+            format!(
+                "def func_{}(): return {} # padding padding padding padding",
+                i, i
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&file_path, &content).expect("write file");
+    let expected_full_tokens = content.len().div_ceil(4);
+
+    let run_slice = |offset: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_tpf"))
+            .env("TPF_CONFIG_DIR", &cfg_dir)
+            .env("TPF_DATA_DIR", &data_dir)
+            .env("TPF_LLM_TOOL", "gemini")
+            .env_remove("TPF_DB_PATH")
+            .env_remove("TPF_ARTIFACT_DIR")
+            .env_remove("TPF_SESSION_ID")
+            .env_remove("TPF_RAW")
+            .args([
+                "read",
+                file_path.to_str().expect("utf8 path"),
+                "--offset",
+                offset,
+                "--limit",
+                "10",
+            ])
+            .output()
+            .expect("run tpf read");
+        assert!(out.status.success());
+    };
+
+    run_slice("1");
+    run_slice("50");
+
+    let conn = Connection::open(data_dir.join("tracking.db")).expect("open db");
+    let mut stmt = conn
+        .prepare(
+            "SELECT input_tokens, output_tokens, saved_tokens, savings_pct, filter_type
+             FROM commands ORDER BY id ASC",
+        )
+        .expect("prepare");
+    let rows: Vec<(i64, i64, i64, f64, String)> = stmt
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .expect("query")
+        .map(|r| r.expect("row"))
+        .collect();
+
+    assert_eq!(rows.len(), 2);
+    // Slice 1 credits full-file baseline
+    assert_eq!(rows[0].0 as usize, expected_full_tokens);
+    assert!(rows[0].2 > 0);
+    assert!(rows[0].3 > 85.0);
+    assert_eq!(rows[0].4, "read:sliced");
+
+    // Slice 2 on the same file in the same tool window caps baseline at slice size
+    assert_eq!(rows[1].0, rows[1].1);
+    assert_eq!(rows[1].2, 0);
+    assert_eq!(rows[1].4, "read:sliced-repeat");
+
+    // `tpf gain --tool gemini --format json` reports positive read savings
+    let gain_out = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("TPF_CONFIG_DIR", &cfg_dir)
+        .env("TPF_DATA_DIR", &data_dir)
+        .env_remove("TPF_DB_PATH")
+        .args(["gain", "--tool", "gemini", "--format", "json"])
+        .output()
+        .expect("run tpf gain");
+    assert!(gain_out.status.success());
+    let gain_json: serde_json::Value =
+        serde_json::from_str(&String::from_utf8_lossy(&gain_out.stdout)).expect("parse gain json");
+    assert!(gain_json["total_saved_tokens"].as_u64().expect("saved") > 0);
+}
+
+#[test]
+fn test_read_canonical_path_dedup_preserves_raw_read_path_column() {
+    use rusqlite::Connection;
+    use tempfile::tempdir;
+
+    let tmp = tempdir().expect("tempdir");
+    let cfg_dir = tmp.path().join("cfg");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&cfg_dir).expect("cfg");
+    std::fs::create_dir_all(&data_dir).expect("data");
+
+    let file_path = tmp.path().join("verify.py");
+    let content = (1..=100)
+        .map(|i| format!("x_{} = {}", i, i))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&file_path, &content).expect("write file");
+
+    // Read 1 via relative `./verify.py`
+    let out1 = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .current_dir(tmp.path())
+        .env("TPF_CONFIG_DIR", &cfg_dir)
+        .env("TPF_DATA_DIR", &data_dir)
+        .env("TPF_SESSION_ID", "canon-session")
+        .env_remove("TPF_DB_PATH")
+        .env_remove("TPF_RAW")
+        .args(["read", "./verify.py", "--offset", "1", "--limit", "5"])
+        .output()
+        .expect("read relative");
+    assert!(out1.status.success());
+
+    // Read 2 via canonical absolute path
+    let canon = std::fs::canonicalize(&file_path).expect("canonicalize");
+    let out2 = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .current_dir(tmp.path())
+        .env("TPF_CONFIG_DIR", &cfg_dir)
+        .env("TPF_DATA_DIR", &data_dir)
+        .env("TPF_SESSION_ID", "canon-session")
+        .env_remove("TPF_DB_PATH")
+        .env_remove("TPF_RAW")
+        .args([
+            "read",
+            canon.to_str().expect("utf8"),
+            "--offset",
+            "20",
+            "--limit",
+            "5",
+        ])
+        .output()
+        .expect("read canonical");
+    assert!(out2.status.success());
+
+    let conn = Connection::open(data_dir.join("tracking.db")).expect("open db");
+    let mut stmt = conn
+        .prepare("SELECT read_path, saved_tokens, filter_type FROM commands ORDER BY id ASC")
+        .expect("prepare");
+    let rows: Vec<(String, i64, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .expect("query")
+        .map(|r| r.expect("row"))
+        .collect();
+
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].0, "./verify.py");
+    assert!(rows[0].1 > 0);
+    assert_eq!(rows[0].2, "read:sliced");
+    assert_eq!(rows[1].1, 0);
+    assert_eq!(rows[1].2, "read:sliced-repeat");
+}
+
+#[test]
+fn test_read_full_file_numbered_logs_zero_saved_tokens() {
+    use rusqlite::Connection;
+    use tempfile::tempdir;
+
+    let tmp = tempdir().expect("tempdir");
+    let cfg_dir = tmp.path().join("cfg");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&cfg_dir).expect("cfg");
+    std::fs::create_dir_all(&data_dir).expect("data");
+
+    let file_path = tmp.path().join("short.py");
+    std::fs::write(&file_path, "a = 1\nb = 2\nc = 3\n").expect("write file");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("TPF_CONFIG_DIR", &cfg_dir)
+        .env("TPF_DATA_DIR", &data_dir)
+        .env_remove("TPF_DB_PATH")
+        .env_remove("TPF_RAW")
+        .args(["read", file_path.to_str().expect("utf8"), "--numbered"])
+        .output()
+        .expect("read full numbered");
+    assert!(out.status.success());
+
+    let conn = Connection::open(data_dir.join("tracking.db")).expect("open db");
+    let (inp, out_tok, sav): (i64, i64, i64) = conn
+        .query_row(
+            "SELECT input_tokens, output_tokens, saved_tokens FROM commands LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .expect("query");
+    assert_eq!(inp, out_tok);
+    assert_eq!(sav, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Issue 4: TPF_CONFIG_DIR / TPF_DATA_DIR / TPF_HOME decouple from $HOME
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_tpf_config_and_data_dirs_isolate_from_home() {
+    use tempfile::tempdir;
+
+    let tmp = tempdir().expect("tempdir");
+    let fake_home = tmp.path().join("sandbox_home");
+    let cfg_dir = tmp.path().join("tpf_cfg");
+    let data_dir = tmp.path().join("tpf_data");
+    let recipes_dir = cfg_dir.join("recipes");
+    let repo_dir = tmp.path().join("repo");
+
+    std::fs::create_dir_all(&fake_home).expect("create fake_home");
+    std::fs::create_dir_all(&recipes_dir).expect("create recipes_dir");
+    std::fs::create_dir_all(&data_dir).expect("create data_dir");
+    std::fs::create_dir_all(&repo_dir).expect("create repo_dir");
+
+    std::fs::write(cfg_dir.join("config.toml"), "[tracking]\nenabled = true\n")
+        .expect("write config.toml");
+
+    std::fs::write(
+        recipes_dir.join("custom.toml"),
+        r#"schema_version = 1
+
+[[recipes]]
+name = "custom-echo-rewrite"
+match_command = "^sh -c echo hello-from-recipe"
+
+[recipes.filter]
+replace = [{ pattern = "hello-from-recipe", replacement = "recipe-applied" }]
+"#,
+    )
+    .expect("write recipe");
+
+    // Recipe loaded from TPF_CONFIG_DIR/recipes applies cleanly
+    let recipe_out = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("HOME", &fake_home)
+        .env("TPF_CONFIG_DIR", &cfg_dir)
+        .env("TPF_DATA_DIR", &data_dir)
+        .env_remove("TPF_HOME")
+        .env_remove("TPF_CONFIG_PATH")
+        .env_remove("TPF_DB_PATH")
+        .env_remove("TPF_RECIPES_DIR")
+        .env_remove("TPF_ARTIFACT_DIR")
+        .env_remove("TPF_PIPE")
+        .env_remove("TPF_RAW")
+        .args(["sh", "-c", "echo hello-from-recipe"])
+        .output()
+        .expect("run custom recipe");
+    assert!(recipe_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&recipe_out.stdout).contains("recipe-applied"),
+        "stdout: {}",
+        String::from_utf8_lossy(&recipe_out.stdout)
+    );
+
+    // Initialize local git repo and verify `tpf git status` succeeds with isolated HOME
+    let init = Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(&repo_dir)
+        .env("HOME", &fake_home)
+        .output()
+        .expect("git init");
+    assert!(init.status.success());
+
+    let git_out = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .current_dir(&repo_dir)
+        .env("HOME", &fake_home)
+        .env("TPF_CONFIG_DIR", &cfg_dir)
+        .env("TPF_DATA_DIR", &data_dir)
+        .env_remove("TPF_HOME")
+        .env_remove("TPF_CONFIG_PATH")
+        .env_remove("TPF_DB_PATH")
+        .env_remove("TPF_ARTIFACT_DIR")
+        .env_remove("TPF_PIPE")
+        .env_remove("TPF_RAW")
+        .args(["git", "status"])
+        .output()
+        .expect("tpf git status");
+    assert!(
+        git_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&git_out.stderr)
+    );
+    assert!(data_dir.join("tracking.db").exists());
+    assert!(!fake_home.join(".local/share/tpf").exists());
+    assert!(!fake_home.join(".config/tpf").exists());
+}
+
+#[test]
+fn test_tpf_home_leaves_child_home_untouched() {
+    use tempfile::tempdir;
+
+    let tmp = tempdir().expect("tempdir");
+    let real_home = tmp.path().join("real_home");
+    let tpf_home = tmp.path().join("tpf_home");
+    std::fs::create_dir_all(&real_home).expect("create real_home");
+    std::fs::create_dir_all(&tpf_home).expect("create tpf_home");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("HOME", &real_home)
+        .env("TPF_HOME", &tpf_home)
+        .env_remove("TPF_CONFIG_DIR")
+        .env_remove("TPF_DATA_DIR")
+        .env_remove("TPF_CONFIG_PATH")
+        .env_remove("TPF_DB_PATH")
+        .env_remove("TPF_PIPE")
+        .env_remove("TPF_RAW")
+        .args(["sh", "-c", "echo $HOME"])
+        .output()
+        .expect("tpf sh -c echo $HOME");
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.trim(), real_home.to_string_lossy());
+    assert!(tpf_home.join(".local/share/tpf/tracking.db").exists());
+    assert!(!real_home.join(".local/share/tpf").exists());
 }

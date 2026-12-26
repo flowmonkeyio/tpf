@@ -233,13 +233,8 @@ pub fn detail_hint(handle: &str) -> String {
 }
 
 pub fn artifact_base_dir() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("TPF_ARTIFACT_DIR") {
-        let trimmed = path.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    Some(dirs::home_dir()?.join(".local/share/tpf/artifacts"))
+    crate::config::non_empty_env("TPF_ARTIFACT_DIR")
+        .or_else(|| crate::config::tpf_data_dir().map(|d| d.join("artifacts")))
 }
 
 pub fn content_hash(text: &str) -> String {

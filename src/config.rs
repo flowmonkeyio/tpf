@@ -1,11 +1,54 @@
-//! Configuration loading from `~/.config/tpf/config.toml`.
+//! Configuration loading from `$TPF_CONFIG_PATH`, `$TPF_CONFIG_DIR/config.toml`,
+//! or `$TPF_HOME/.config/tpf/config.toml` (falling back to `~/.config/tpf/config.toml`).
 //!
-//! All fields have serde defaults — tpf works with no config file.
-//! Database path resolution: `TPF_DB_PATH` env > config > `~/.local/share/tpf/tracking.db`.
+//! All fields have serde defaults - tpf works with no config file.
+//! Database path resolution: `TPF_DB_PATH` env > config > `$TPF_DATA_DIR/tracking.db`
+//! > `$TPF_HOME/.local/share/tpf/tracking.db` > `~/.local/share/tpf/tracking.db`.
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::path::PathBuf;
+
+/// Read an environment variable, trimming whitespace; returns `None` if unset or empty.
+pub(crate) fn non_empty_env(var: &str) -> Option<PathBuf> {
+    let val = std::env::var(var).ok()?;
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
+/// Base home directory for TPF paths (`TPF_HOME` > `dirs::home_dir()`).
+pub fn tpf_home_dir() -> Option<PathBuf> {
+    non_empty_env("TPF_HOME").or_else(dirs::home_dir)
+}
+
+/// TPF configuration directory (`TPF_CONFIG_DIR` > `$TPF_HOME/.config/tpf`).
+pub fn tpf_config_dir() -> Option<PathBuf> {
+    non_empty_env("TPF_CONFIG_DIR").or_else(|| tpf_home_dir().map(|h| h.join(".config/tpf")))
+}
+
+/// TPF data directory (`TPF_DATA_DIR` > `$TPF_HOME/.local/share/tpf`).
+pub fn tpf_data_dir() -> Option<PathBuf> {
+    non_empty_env("TPF_DATA_DIR").or_else(|| tpf_home_dir().map(|h| h.join(".local/share/tpf")))
+}
+
+/// TPF recipes directory (`TPF_RECIPES_DIR` > `$TPF_CONFIG_DIR/recipes`).
+pub fn recipes_dir() -> Option<PathBuf> {
+    non_empty_env("TPF_RECIPES_DIR").or_else(|| tpf_config_dir().map(|d| d.join("recipes")))
+}
+
+/// TPF tee capture directory (`TPF_TEE_DIR` > `$TPF_DATA_DIR/tee`).
+pub fn tee_dir() -> Option<PathBuf> {
+    non_empty_env("TPF_TEE_DIR").or_else(|| tpf_data_dir().map(|d| d.join("tee")))
+}
+
+/// TPF learn capture directory (`TPF_LEARN_DIR` > `$TPF_DATA_DIR/learn`).
+pub fn learn_dir() -> Option<PathBuf> {
+    non_empty_env("TPF_LEARN_DIR").or_else(|| tpf_data_dir().map(|d| d.join("learn")))
+}
 
 fn default_true() -> bool {
     true
@@ -170,8 +213,8 @@ impl Config {
 
     pub fn resolve_db_path(&self) -> PathBuf {
         // Priority: TPF_DB_PATH env > config > default
-        if let Ok(env_path) = std::env::var("TPF_DB_PATH") {
-            return PathBuf::from(env_path);
+        if let Some(env_path) = non_empty_env("TPF_DB_PATH") {
+            return env_path;
         }
         if let Some(ref db_path) = self.tracking.database_path {
             return db_path.clone();
@@ -180,8 +223,7 @@ impl Config {
     }
 
     pub fn set_learn_enabled(enabled: bool) -> Result<()> {
-        let config_path =
-            Self::config_path().context("Cannot determine home directory for config")?;
+        let config_path = Self::config_path().context("Cannot determine TPF config directory")?;
         if let Some(parent) = config_path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("Failed to create config dir: {}", parent.display()))?;
@@ -243,18 +285,12 @@ impl Config {
     }
 
     fn config_path() -> Option<PathBuf> {
-        if let Ok(path) = std::env::var("TPF_CONFIG_PATH") {
-            let trimmed = path.trim();
-            if !trimmed.is_empty() {
-                return Some(PathBuf::from(trimmed));
-            }
-        }
-        Some(dirs::home_dir()?.join(".config/tpf/config.toml"))
+        non_empty_env("TPF_CONFIG_PATH").or_else(|| tpf_config_dir().map(|d| d.join("config.toml")))
     }
 
     fn default_db_path() -> PathBuf {
-        dirs::home_dir()
-            .map(|h| h.join(".local/share/tpf/tracking.db"))
+        tpf_data_dir()
+            .map(|d| d.join("tracking.db"))
             .unwrap_or_else(|| PathBuf::from("/tmp/tpf/tracking.db"))
     }
 }
@@ -287,6 +323,43 @@ fn unique_strings(values: Vec<String>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl EnvGuard {
+        fn capture(keys: &[&'static str]) -> Self {
+            let saved = keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in self.saved.drain(..) {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    const ALL_TPF_PATH_VARS: &[&str] = &[
+        "TPF_HOME",
+        "TPF_CONFIG_DIR",
+        "TPF_DATA_DIR",
+        "TPF_CONFIG_PATH",
+        "TPF_DB_PATH",
+        "TPF_RECIPES_DIR",
+        "TPF_TEE_DIR",
+        "TPF_LEARN_DIR",
+        "TPF_ARTIFACT_DIR",
+    ];
 
     #[test]
     fn test_default_values() {
@@ -305,6 +378,12 @@ mod tests {
 
     #[test]
     fn test_load_missing_file_returns_defaults() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvGuard::capture(ALL_TPF_PATH_VARS);
+        std::env::set_var(
+            "TPF_CONFIG_PATH",
+            "/tmp/tpf_nonexistent_config_for_test.toml",
+        );
         let config = Config::load().expect("should return defaults");
         assert!(config.tracking.enabled);
         assert_eq!(config.tracking.history_days, 90);
@@ -312,30 +391,98 @@ mod tests {
 
     #[test]
     fn test_resolve_db_path_default() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvGuard::capture(ALL_TPF_PATH_VARS);
+        for k in ALL_TPF_PATH_VARS {
+            std::env::remove_var(k);
+        }
         let config = Config::default();
-        // Temporarily clear env var
-        let prev = std::env::var("TPF_DB_PATH").ok();
-        std::env::remove_var("TPF_DB_PATH");
         let path = config.resolve_db_path();
         assert!(path.to_string_lossy().ends_with("tpf/tracking.db"));
-        // Restore
-        if let Some(v) = prev {
-            std::env::set_var("TPF_DB_PATH", v);
-        }
     }
 
     #[test]
     fn test_resolve_db_path_env() {
-        let config = Config::default();
-        let prev = std::env::var("TPF_DB_PATH").ok();
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvGuard::capture(ALL_TPF_PATH_VARS);
         std::env::set_var("TPF_DB_PATH", "/tmp/test.db");
+        let config = Config::default();
         let path = config.resolve_db_path();
         assert_eq!(path, PathBuf::from("/tmp/test.db"));
-        // Restore
-        std::env::remove_var("TPF_DB_PATH");
-        if let Some(v) = prev {
-            std::env::set_var("TPF_DB_PATH", v);
+    }
+
+    #[test]
+    fn test_tpf_home_and_override_hierarchy() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvGuard::capture(ALL_TPF_PATH_VARS);
+        for k in ALL_TPF_PATH_VARS {
+            std::env::remove_var(k);
         }
+
+        std::env::set_var("TPF_HOME", "/tmp/tpf-home");
+        assert_eq!(tpf_home_dir(), Some(PathBuf::from("/tmp/tpf-home")));
+        assert_eq!(
+            tpf_config_dir(),
+            Some(PathBuf::from("/tmp/tpf-home/.config/tpf"))
+        );
+        assert_eq!(
+            tpf_data_dir(),
+            Some(PathBuf::from("/tmp/tpf-home/.local/share/tpf"))
+        );
+        assert_eq!(
+            recipes_dir(),
+            Some(PathBuf::from("/tmp/tpf-home/.config/tpf/recipes"))
+        );
+        assert_eq!(
+            tee_dir(),
+            Some(PathBuf::from("/tmp/tpf-home/.local/share/tpf/tee"))
+        );
+        assert_eq!(
+            learn_dir(),
+            Some(PathBuf::from("/tmp/tpf-home/.local/share/tpf/learn"))
+        );
+        assert_eq!(
+            Config::config_path(),
+            Some(PathBuf::from("/tmp/tpf-home/.config/tpf/config.toml"))
+        );
+        assert_eq!(
+            Config::default_db_path(),
+            PathBuf::from("/tmp/tpf-home/.local/share/tpf/tracking.db")
+        );
+
+        // Specific dir overrides win over TPF_HOME
+        std::env::set_var("TPF_CONFIG_DIR", "/tmp/tpf-cfg");
+        std::env::set_var("TPF_DATA_DIR", "/tmp/tpf-data");
+        assert_eq!(tpf_config_dir(), Some(PathBuf::from("/tmp/tpf-cfg")));
+        assert_eq!(tpf_data_dir(), Some(PathBuf::from("/tmp/tpf-data")));
+        assert_eq!(recipes_dir(), Some(PathBuf::from("/tmp/tpf-cfg/recipes")));
+        assert_eq!(tee_dir(), Some(PathBuf::from("/tmp/tpf-data/tee")));
+        assert_eq!(learn_dir(), Some(PathBuf::from("/tmp/tpf-data/learn")));
+
+        // Blank/whitespace env vars are ignored
+        std::env::set_var("TPF_CONFIG_PATH", "   ");
+        assert_eq!(
+            Config::config_path(),
+            Some(PathBuf::from("/tmp/tpf-cfg/config.toml"))
+        );
+        std::env::set_var("TPF_DB_PATH", "  ");
+        assert_eq!(
+            Config::default().resolve_db_path(),
+            PathBuf::from("/tmp/tpf-data/tracking.db")
+        );
+
+        // Leaf overrides win over TPF_CONFIG_DIR / TPF_DATA_DIR
+        std::env::set_var("TPF_RECIPES_DIR", "/tmp/custom-recipes");
+        std::env::set_var("TPF_TEE_DIR", "/tmp/custom-tee");
+        std::env::set_var("TPF_LEARN_DIR", "/tmp/custom-learn");
+        std::env::set_var("TPF_CONFIG_PATH", "/tmp/custom.toml");
+        assert_eq!(recipes_dir(), Some(PathBuf::from("/tmp/custom-recipes")));
+        assert_eq!(tee_dir(), Some(PathBuf::from("/tmp/custom-tee")));
+        assert_eq!(learn_dir(), Some(PathBuf::from("/tmp/custom-learn")));
+        assert_eq!(
+            Config::config_path(),
+            Some(PathBuf::from("/tmp/custom.toml"))
+        );
     }
 
     #[test]

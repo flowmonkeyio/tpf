@@ -1,9 +1,10 @@
-//! Agent-facing usage guide — printed by `tpf guide`.
+//! Agent-facing usage guide - printed by `tpf guide`.
 
-pub const AGENT_GUIDE: &str = r#"# TPF (Token Proxy Filter) — Agent Instructions
+pub const AGENT_GUIDE: &str = r#"# TPF (Token Proxy Filter) - Agent Instructions
 
 TPF intercepts command output and strips noise before it reaches your context window.
-Your arguments pass through exactly by default — no quoting changes, no extra shell layer.
+Your arguments pass through exactly by default - no quoting changes, no extra shell layer.
+Child `stdin` (including pipes and heredocs such as `tpf python3 - << 'EOF'`) passes straight through to the child process.
 If a project explicitly enables execution-shaping profiles in `config.toml`, selected direct commands may run through machine-friendly variants instead.
 
 ## Prefix commands with tpf
@@ -20,7 +21,7 @@ tpf psql "$DATABASE_URL" -c "SELECT count(*) FROM users"
 cd, echo, cat, head, tail, mkdir, rm, mv, cp, chmod, pwd, export, source,
 set, unset, alias, read, printf, test, true, false, which, touch.
 
-## Piped commands — use TPF_PIPE
+## Piped commands - use TPF_PIPE
 
 Set `TPF_PIPE` with the pipe part. First command keeps exact argv.
 
@@ -43,6 +44,27 @@ tpf cargo fmt && tpf cargo test
 ## Do NOT prefix
 
 Redirections (>, <), logical OR (||), background (&), subshells ($(), backticks).
+
+## Raw bypass and JSON passthrough
+
+Valid JSON objects, JSON arrays, and multi-line NDJSON payloads are automatically detected and passed through untouched (`passthrough:json` / `piped:json`) so sampling never corrupts structured stdout.
+
+To explicitly disable filtering and line sampling for a single invocation, pass `--raw` before the command (or set `TPF_RAW=1`):
+
+```
+tpf --raw python3 script.py
+tpf filter --raw --source-cmd "cargo test"
+tpf read src/main.rs --offset 1 --limit 80 --raw
+```
+
+## Sandboxed shells and custom paths
+
+When running inside a sandboxed shell where `$HOME` is isolated, set `TPF_HOME` (or `TPF_CONFIG_DIR` and `TPF_DATA_DIR`) instead of overriding `$HOME` so child `git` and `python` processes keep their normal environment:
+
+```
+TPF_HOME="/Users/you" tpf git status
+TPF_CONFIG_DIR="/path/to/config" TPF_DATA_DIR="/path/to/data" tpf git diff
+```
 
 ## Interactive approvals that require a real TTY
 
@@ -94,8 +116,7 @@ tpf exec 'sudo git log | head'
 
 ## Understanding filtered output
 
-TPF may truncate output. You'll see notes like `[882 total lines, showing first 200]`.
-Failed commands save full raw output to disk, and reads/failures may also emit `[detail: tpf detail art_...]` handles for progressive disclosure.
+TPF may truncate or sample output. Whenever non-passthrough truncation, sampling, or recipe filtering omits content, TPF persists the raw output and emits a `[detail: tpf detail art_...]` handle so you can inspect omitted lines via `tpf detail <handle>`. Failed commands also save full raw output to disk.
 
 ## Recipes
 

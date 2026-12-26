@@ -59,7 +59,7 @@ CREATE INDEX IF NOT EXISTS idx_content_hash ON commands(content_hash);
 CREATE INDEX IF NOT EXISTS idx_pipeline_pattern ON commands(pipeline_pattern);
 "#;
 
-/// Tools that have subcommands — base_cmd keeps first two words.
+/// Tools that have subcommands - base_cmd keeps first two words.
 /// Everything else: base_cmd is just the first word.
 const SUBCOMMAND_TOOLS: &[&str] = &[
     "git",
@@ -81,10 +81,10 @@ const SUBCOMMAND_TOOLS: &[&str] = &[
 
 /// Extract the base command for aggregation.
 ///
-/// `git log --oneline -5`  → `git log`
-/// `cargo test --release`  → `cargo test`
-/// `ls -la /some/path`     → `ls`
-/// `python script.py`      → `python`
+/// `git log --oneline -5`  -> `git log`
+/// `cargo test --release`  -> `cargo test`
+/// `ls -la /some/path`     -> `ls`
+/// `python script.py`      -> `python`
 pub fn extract_base_cmd(cmd: &str) -> String {
     let mut words = cmd.split_whitespace();
     let first = match words.next() {
@@ -93,7 +93,7 @@ pub fn extract_base_cmd(cmd: &str) -> String {
     };
     if SUBCOMMAND_TOOLS.contains(&first) {
         if let Some(sub) = words.next() {
-            // Skip flags as subcommand (e.g. "git -C /path log" → "git")
+            // Skip flags as subcommand (e.g. "git -C /path log" -> "git")
             if !sub.starts_with('-') {
                 return format!("{} {}", first, sub);
             }
@@ -142,11 +142,11 @@ impl QueryFilter {
         }
         if let Some(ref p) = self.project {
             if p.starts_with('/') {
-                // Absolute path — exact match
+                // Absolute path - exact match
                 params.push(p.clone());
                 clauses.push(format!("project_path = ?{}", params.len()));
             } else {
-                // Name/substring — LIKE match
+                // Name/substring - LIKE match
                 params.push(format!("%{}%", p));
                 clauses.push(format!("project_path LIKE ?{}", params.len()));
             }
@@ -418,7 +418,7 @@ impl Tracker {
         }
         if version < 6 {
             // Migration v6: normalize project_path to git root
-            // Subdirectories like my-project/packages/api → my-project
+            // Subdirectories like my-project/packages/api -> my-project
             let mut stmt = conn
                 .prepare("SELECT DISTINCT project_path FROM commands WHERE project_path != ''")?;
             let paths: Vec<String> = stmt
@@ -621,6 +621,100 @@ impl Tracker {
 
         self.cleanup()?;
         Ok(())
+    }
+
+    /// Returns true if `file_path` (or its canonical target) already has a recorded
+    /// `read` / `mcp-read` row in the active session (or within the last 6 hours
+    /// for the same `llm_tool` when `session_id` is empty).
+    pub fn has_recent_read_baseline(
+        &self,
+        file_path: &str,
+        context: &crate::filter::context::FilterContext,
+    ) -> bool {
+        let raw_path = file_path;
+        let canonical_target = std::fs::canonicalize(file_path).ok();
+        let canonical_str = canonical_target
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| raw_path.to_string());
+
+        let session_id = context.session_id.as_deref().filter(|s| !s.is_empty());
+        let cutoff = (Utc::now() - chrono::Duration::hours(6)).to_rfc3339();
+
+        let direct_hit: bool = if let Some(sid) = session_id {
+            self.conn
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM commands
+                        WHERE route IN ('read', 'mcp-read')
+                          AND (read_path = ?1 OR read_path = ?2)
+                          AND session_id = ?3
+                    )",
+                    params![raw_path, canonical_str, sid],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                != 0
+        } else {
+            self.conn
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM commands
+                        WHERE route IN ('read', 'mcp-read')
+                          AND (read_path = ?1 OR read_path = ?2)
+                          AND llm_tool = ?3
+                          AND timestamp >= ?4
+                    )",
+                    params![raw_path, canonical_str, &context.llm_tool, cutoff],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                != 0
+        };
+
+        if direct_hit {
+            return true;
+        }
+
+        // Reverse-direction fallback: handles `./file.py` logged before `/abs/path/file.py`
+        // or `/var/...` logged before `/private/var/...` on macOS.
+        let Some(target) = canonical_target else {
+            return false;
+        };
+        let distinct_sql = if session_id.is_some() {
+            "SELECT DISTINCT read_path FROM commands
+             WHERE route IN ('read', 'mcp-read')
+               AND read_path != ''
+               AND session_id = ?1"
+        } else {
+            "SELECT DISTINCT read_path FROM commands
+             WHERE route IN ('read', 'mcp-read')
+               AND read_path != ''
+               AND llm_tool = ?1
+               AND timestamp >= ?2"
+        };
+
+        let Ok(mut stmt) = self.conn.prepare(distinct_sql) else {
+            return false;
+        };
+        fn map_read_path(row: &rusqlite::Row<'_>) -> rusqlite::Result<String> {
+            row.get::<_, String>(0)
+        }
+        let rows = if let Some(sid) = session_id {
+            stmt.query_map(params![sid], map_read_path)
+        } else {
+            stmt.query_map(params![&context.llm_tool, cutoff], map_read_path)
+        };
+
+        if let Ok(iter) = rows {
+            for path in iter.flatten() {
+                if std::fs::canonicalize(&path).ok().as_ref() == Some(&target) {
+                    return true;
+                }
+            }
+        }
+
+        false
     }
 
     fn cleanup(&self) -> Result<()> {
@@ -973,6 +1067,7 @@ impl Tracker {
                     WHEN original_cmd LIKE 'ls%' OR original_cmd LIKE 'eza%' OR original_cmd LIKE 'exa%' THEN 'ls' \
                     WHEN original_cmd LIKE 'find %' THEN 'find' \
                     WHEN original_cmd LIKE 'tree%' THEN 'tree' \
+                    WHEN route IN ('read', 'mcp-read') OR original_cmd LIKE 'read %' THEN 'read' \
                     ELSE 'other' \
                 END as category, \
                 COUNT(*), SUM(input_tokens), SUM(saved_tokens), CASE WHEN SUM(input_tokens) > 0 THEN SUM(saved_tokens) * 100.0 / SUM(input_tokens) ELSE 0.0 END \
@@ -1257,6 +1352,10 @@ impl TimedExecution {
         }
     }
 
+    pub fn elapsed_ms(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+
     pub fn track(
         &self,
         db_path: &Path,
@@ -1267,9 +1366,29 @@ impl TimedExecution {
         history_days: u32,
         context: &crate::filter::context::FilterContext,
     ) {
-        let elapsed_ms = self.start.elapsed().as_millis() as u64;
-        let input_tokens = estimate_tokens(raw);
-        let output_tokens = estimate_tokens(filtered);
+        self.track_with_tokens(
+            db_path,
+            tpf_cmd,
+            estimate_tokens(raw),
+            estimate_tokens(filtered),
+            filter_type,
+            history_days,
+            context,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn track_with_tokens(
+        &self,
+        db_path: &Path,
+        tpf_cmd: &str,
+        input_tokens: usize,
+        output_tokens: usize,
+        filter_type: &str,
+        history_days: u32,
+        context: &crate::filter::context::FilterContext,
+    ) {
+        let elapsed_ms = self.elapsed_ms();
         let saved_tokens = input_tokens.saturating_sub(output_tokens);
         let savings_pct = if input_tokens > 0 {
             (saved_tokens as f64 / input_tokens as f64) * 100.0
@@ -1837,11 +1956,65 @@ mod tests {
     }
 
     #[test]
+    fn test_has_recent_read_baseline_and_read_category() {
+        let db_path = temp_db();
+        let tracker = Tracker::new(&db_path).expect("should create tracker");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target_file = tmp.path().join("sample.py");
+        std::fs::write(&target_file, "print('hi')\n").expect("write file");
+        let file_str = target_file.to_str().expect("utf8");
+
+        let ctx = crate::filter::context::FilterContext::from_parts(
+            &format!("read {}", file_str),
+            Some("read"),
+            Some("read"),
+            0,
+            false,
+            false,
+            Some("gemini".to_string()),
+        )
+        .with_read_metadata(file_str, 1, Some(5), "code", "hash1");
+
+        assert!(!tracker.has_recent_read_baseline(file_str, &ctx));
+
+        tracker
+            .record_with_context(
+                &RecordInput {
+                    original_cmd: &ctx.source_cmd,
+                    tpf_cmd: "tpf read sample.py --limit 5",
+                    input_tokens: 500,
+                    output_tokens: 50,
+                    saved_tokens: 450,
+                    savings_pct: 90.0,
+                    exec_time_ms: 4,
+                    filter_type: "read:sliced",
+                },
+                &ctx,
+            )
+            .expect("record read");
+
+        let canonical = std::fs::canonicalize(&target_file)
+            .expect("canonicalize")
+            .to_string_lossy()
+            .into_owned();
+        assert!(tracker.has_recent_read_baseline(&canonical, &ctx));
+
+        let cats = tracker
+            .get_by_category(&QueryFilter::new())
+            .expect("categories");
+        assert_eq!(cats.len(), 1);
+        assert_eq!(cats[0].category, "read");
+        assert_eq!(cats[0].total_saved_tokens, 450);
+
+        std::fs::remove_file(&db_path).ok();
+    }
+
+    #[test]
     fn test_savings_pct_volume_weighted() {
         let db_path = temp_db();
         let tracker = Tracker::new(&db_path).expect("should create tracker");
 
-        // Small command: input=100, saved=10 → 10% per-row
+        // Small command: input=100, saved=10 -> 10% per-row
         tracker
             .record(
                 "git status",
@@ -1858,7 +2031,7 @@ mod tests {
             )
             .expect("should record");
 
-        // Large command: input=10000, saved=9000 → 90% per-row
+        // Large command: input=10000, saved=9000 -> 90% per-row
         tracker
             .record(
                 "git status",

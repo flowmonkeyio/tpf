@@ -209,9 +209,13 @@ For read-only exploration from the CLI, use `tpf read` instead of `sed -n`, `nl`
 
 ```sh
 tpf read README.md --offset 120 --limit 40 --numbered
+tpf read config.json --offset 1 --limit 80 --raw
 ```
 
-`tpf read` keeps exact line-slice semantics, tracks read metadata separately, and routes MCP reads through the same code path.
+`tpf read` keeps exact line-slice semantics, tracks read metadata separately, and routes MCP reads through the same code path. Pass `--raw` (or `TPF_RAW=1`) when you want exact un-compacted slice text while still recording read analytics.
+
+For `tpf gain`, sliced reads credit token savings against the full underlying file baseline once per distinct file per session (`TPF_SESSION_ID`) or rolling 6-hour tool window (`read:sliced`), while additional slices of the same file within that window log `0` marginal savings (`read:sliced-repeat`) so multi-slice exploration never overcounts.
+
 When tpf compresses a read or recognizes a repeated slice in the same session, it appends a retrieval hint like `[detail: tpf detail art_...]`. Run `tpf detail <handle>` to recover the full stored slice.
 
 ## MCP Server (Claude Code)
@@ -344,7 +348,13 @@ match_project = "my-frontend"
 
 ### Generic Fallbacks And Passthrough
 
-Any command not matched by a recipe or built-in stub now gets one safe generic fallback pass first. TPF can strip ANSI noise, compact long paths, summarize large generic output, and extract test or error lines when the content kind allows it. Read-style output still stays conservative. If the fallback would not shrink the payload, tpf falls back to passthrough and still tracks the tokens for analytics.
+Any command not matched by a recipe or built-in stub gets one safe generic fallback pass first:
+- **Child `stdin` inheritance**: Direct commands (`tpf python3 - << 'EOF'`, piped inputs into `tpf <cmd>`) inherit `stdin` whenever `tpf` itself is not reading `stdin` (`tpf filter` / `tpf recipe-install`).
+- **Valid JSON / NDJSON passthrough**: Valid JSON objects/arrays and multi-line NDJSON streams automatically bypass generic line sampling (`passthrough:json` / `piped:json`) so structured stdout stays parseable.
+- **`--raw` / `TPF_RAW=1` bypass**: Pass `tpf --raw <cmd>` (or `TPF_RAW=1`) to bypass output filtering and recipe truncation while preserving exit codes and analytics.
+- **Universal recovery handles**: Every non-passthrough truncation, generic line sample, or recipe elision persists the raw output buffer and emits `[detail: tpf detail <handle>]` (to `stderr` when filtered stdout is valid JSON, or as a trailing line otherwise) even when `exit_code == 0`.
+
+When output is neither JSON nor `--raw`, TPF strips ANSI noise, compacts long paths, summarizes large generic output, and extracts test or error lines when the content kind allows it. If the fallback does not shrink the payload, tpf falls back to passthrough and still tracks tokens for analytics.
 
 ### Never Rewritten
 
@@ -517,9 +527,13 @@ exclude_commands = []     # commands to never rewrite, e.g. ["npm", "yarn"]
 enabled = false           # persistent learn mode (default: false, use tpf learn on/off)
 ```
 
-Override the database path per-session:
+Override paths and raw-output behavior via environment variables (useful for sandboxed agent shells where `$HOME` is isolated and overriding `$HOME` would break child tools like `git`):
 ```sh
-TPF_DB_PATH=/tmp/test.db tpf git status
+TPF_HOME=/Users/you tpf git status                 # resolves ~/.config/tpf and ~/.local/share/tpf under TPF_HOME without overriding $HOME
+TPF_CONFIG_DIR=/custom/config/tpf tpf recipes      # override config + recipes root directly
+TPF_DATA_DIR=/custom/data/tpf tpf gain             # override tracking DB, artifacts, tee, and learn root
+TPF_DB_PATH=/tmp/test.db tpf git status            # override SQLite tracking DB path only
+TPF_RAW=1 tpf python3 script.py                    # bypass output filtering/sampling while still tracking
 ```
 
 ## Agent Prompt

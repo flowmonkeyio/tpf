@@ -26,7 +26,7 @@ struct HookStatus {
 }
 
 fn detect_hooks() -> Vec<HookStatus> {
-    let home = match dirs::home_dir() {
+    let home = match crate::config::tpf_home_dir() {
         Some(h) => h,
         None => {
             return vec![
