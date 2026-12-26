@@ -1,0 +1,682 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# install-agent-ops.sh - Hardened, idempotent macOS installer for ~/agent-ops v2.
+# Compatible with macOS bash 3.2+ and Linux bash 4/5.
+
+OPS_ROOT="${OPS_ROOT:-$HOME/agent-ops}"
+TPF_REPO="${TPF_REPO:-$HOME/Documents/dev/tpf}"
+HOPLON_REPO="${HOPLON_REPO:-$HOME/Documents/dev/Hoplon}"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+SYNC_SRC="${SYNC_SRC:-$SCRIPT_DIR/agent-ops-sync.sh}"
+
+MODE="dry-run"
+FORCE_ONLINE=0
+
+QUARANTINE_PATTERNS=(
+  "brickbuilder-ai"
+  "bild-fg-01"
+  "models.zip"
+)
+
+usage() {
+  cat <<'EOF'
+Usage: install-agent-ops.sh [--dry-run|--apply] [--force-online] [-h|--help]
+
+Options:
+  --dry-run       Preview all actions without modifying the filesystem (default).
+  --apply         Execute mutations to install/migrate ~/agent-ops v2.
+  --force-online  Continue even if live tpf or mcp-server processes are running.
+  -h, --help      Show this help message.
+
+Environment overrides:
+  OPS_ROOT      Target ops root (default: $HOME/agent-ops)
+  TPF_REPO      Path to tpf Rust repo (default: $HOME/Documents/dev/tpf)
+  HOPLON_REPO   Path to Hoplon repo (default: $HOME/Documents/dev/Hoplon)
+  SYNC_SRC      Path to agent-ops-sync.sh (default: alongside this script)
+EOF
+}
+
+parse_args() {
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --dry-run)
+        MODE="dry-run"
+        ;;
+      --apply)
+        MODE="apply"
+        ;;
+      --force-online)
+        FORCE_ONLINE=1
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        echo "ERROR: unknown argument '$1'" >&2
+        usage >&2
+        exit 2
+        ;;
+    esac
+    shift
+  done
+}
+
+log() {
+  printf '%s\n' "$*"
+}
+
+canonical_path() {
+  local p="$1"
+  if [ -d "$p" ]; then
+    (cd "$p" && pwd -P)
+  else
+    python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$p"
+  fi
+}
+
+sha256_file() {
+  local path="$1"
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$path" | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$path" | awk '{print $1}'
+  else
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$path"
+  fi
+}
+
+copy_tree_contents() {
+  local src="$1"
+  local dst="$2"
+  mkdir -p "$dst"
+  if command -v rsync >/dev/null 2>&1; then
+    rsync -a "$src/" "$dst/"
+  else
+    cp -Rp "$src/." "$dst/"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Step 1: Pre-flight & Offline Safety
+# ---------------------------------------------------------------------------
+check_live_processes() {
+  log "  [1.1] Checking for live tpf / mcp-server processes..."
+  local matches=""
+  if command -v pgrep >/dev/null 2>&1; then
+    matches="$(pgrep -fl "tpf|mcp-server" 2>/dev/null \
+      | awk -v self="$$" -v parent="$PPID" '$1 != self && $1 != parent' \
+      | grep -v "install-agent-ops.sh" \
+      | grep -v "pgrep -fl" || true)"
+  else
+    log "  [WARN] pgrep not found; skipping process check."
+    return 0
+  fi
+
+  if [ -n "$matches" ]; then
+    log "  [WARN] Live tpf / mcp-server processes detected:"
+    printf '%s\n' "$matches" | sed 's/^/         /'
+    if [ "$FORCE_ONLINE" -eq 1 ]; then
+      log "  [WARN] --force-online set; proceeding anyway."
+    elif [ "$MODE" = "apply" ]; then
+      log "  [ERROR] Aborting offline install. Stop running processes or pass --force-online." >&2
+      exit 1
+    else
+      log "  [DRY-RUN] Would abort in --apply mode unless stopped or --force-online is passed."
+    fi
+  else
+    log "  [OK] No live tpf / mcp-server processes found."
+  fi
+}
+
+checkpoint_sqlite_wal() {
+  local db="$HOME/.local/share/tpf/tracking.db"
+  log "  [1.2] Checking SQLite WAL checkpoint for $db..."
+  if [ ! -f "$db" ]; then
+    log "  [OK] No existing tracking.db found."
+    return 0
+  fi
+
+  if ! command -v sqlite3 >/dev/null 2>&1; then
+    log "  [WARN] sqlite3 CLI not found; cannot run PRAGMA wal_checkpoint(TRUNCATE)."
+    return 0
+  fi
+
+  if [ "$MODE" = "dry-run" ]; then
+    log "  [DRY-RUN] sqlite3 \"$db\" \"PRAGMA wal_checkpoint(TRUNCATE);\""
+  else
+    local out
+    out="$(sqlite3 "$db" "PRAGMA wal_checkpoint(TRUNCATE);")"
+    log "  [OK] WAL checkpoint result: $out"
+  fi
+}
+
+scan_a4_quarantine() {
+  local tpf_state="$HOME/.local/share/tpf"
+  log "  [1.3] Scanning $tpf_state for A4-quarantined strings..."
+
+  local total_hits=0
+  local pat count
+
+  for pat in "${QUARANTINE_PATTERNS[@]}"; do
+    count=0
+    local hits_summary=""
+
+    local db="$tpf_state/tracking.db"
+    if [ -f "$db" ]; then
+      local db_hits=0
+      if command -v sqlite3 >/dev/null 2>&1; then
+        db_hits="$(sqlite3 "$db" .dump 2>/dev/null | grep -c "$pat" || true)"
+      else
+        db_hits="$(grep -ac "$pat" "$db" 2>/dev/null || true)"
+      fi
+      db_hits="${db_hits:-0}"
+      if [ "$db_hits" -gt 0 ]; then
+        count=$((count + db_hits))
+        hits_summary="${hits_summary} tracking.db(${db_hits})"
+      fi
+    fi
+
+    local sub dir_hits
+    for sub in artifacts tee learn; do
+      if [ -d "$tpf_state/$sub" ]; then
+        dir_hits="$( { grep -ra "$pat" "$tpf_state/$sub" 2>/dev/null || true; } | wc -l | tr -d ' ')"
+        dir_hits="${dir_hits:-0}"
+        if [ "$dir_hits" -gt 0 ]; then
+          count=$((count + dir_hits))
+          hits_summary="${hits_summary} ${sub}/(${dir_hits})"
+        fi
+      fi
+    done
+
+    if [ "$count" -gt 0 ]; then
+      log "  [CONTAMINATED] '$pat': $count hit(s) in${hits_summary}"
+      total_hits=$((total_hits + count))
+    else
+      log "  [CLEAN]        '$pat': 0 hits"
+    fi
+  done
+
+  if [ "$total_hits" -gt 0 ]; then
+    log "  [SUMMARY] A4 contamination detected ($total_hits total hit(s))."
+    log "            Quarantined history will NOT be copied into fab-isolated."
+  else
+    log "  [SUMMARY] A4 scan clean (0 hits across scanned targets)."
+  fi
+
+  local fab_dir="$OPS_ROOT/state/fab-isolated/tpf"
+  local gen_dir="$OPS_ROOT/state/general/tpf"
+
+  log "  [1.3b] Ensuring isolated state dirs..."
+  if [ "$MODE" = "dry-run" ]; then
+    log "  [DRY-RUN] mkdir -p \"$fab_dir\" (strictly empty, 0 copied history)"
+    log "  [DRY-RUN] mkdir -p \"$gen_dir\""
+    if [ -d "$tpf_state" ]; then
+      log "  [DRY-RUN] migrate $tpf_state/ -> $gen_dir/ (never to $fab_dir/)"
+    fi
+  else
+    mkdir -p "$fab_dir" "$gen_dir"
+    if [ -d "$tpf_state" ]; then
+      copy_tree_contents "$tpf_state" "$gen_dir"
+      log "  [OK] Migrated $tpf_state -> $gen_dir"
+    else
+      log "  [OK] No legacy $tpf_state directory to migrate."
+    fi
+    local fab_count
+    fab_count="$(find "$fab_dir" -mindepth 1 -maxdepth 1 2>/dev/null | wc -l | tr -d ' ')"
+    if [ "$fab_count" -ne 0 ]; then
+      log "  [ERROR] $fab_dir is not empty ($fab_count entries). Refusing to continue." >&2
+      exit 1
+    fi
+    log "  [OK] $fab_dir verified strictly empty (0 entries)."
+  fi
+}
+
+update_codex_writable_roots() {
+  local codex_cfg="$HOME/.codex/config.toml"
+  local target_tpf
+  target_tpf="$(canonical_path "$OPS_ROOT/state/general/tpf")"
+  log "  [1.4] Checking $codex_cfg for symlinked or old ~/.local/share/tpf writable_roots..."
+
+  if [ ! -e "$codex_cfg" ] && [ ! -L "$codex_cfg" ]; then
+    log "  [OK] No $codex_cfg present."
+    return 0
+  fi
+
+  if [ -L "$codex_cfg" ]; then
+    log "  [WARN] $codex_cfg is currently a symlink -> $(readlink "$codex_cfg")"
+  fi
+
+  python3 - "$codex_cfg" "$HOME" "$target_tpf" "$MODE" <<'PY' | sed 's/^/         /'
+import os
+import re
+import sys
+import tempfile
+
+cfg_path, home, target_tpf, mode = sys.argv[1:5]
+with open(cfg_path, "r", encoding="utf-8") as f:
+    text = f.read()
+
+block_re = re.compile(r'(writable_roots\s*=\s*\[)(.*?)(\])', re.DOTALL)
+old_tokens = [
+    os.path.join(home, ".local/share/tpf"),
+    "~/.local/share/tpf",
+    "$HOME/.local/share/tpf",
+]
+
+found_issues = []
+
+def is_symlink_path(p):
+    expanded = os.path.expandvars(os.path.expanduser(p))
+    return os.path.islink(expanded) or (os.path.exists(expanded) and os.path.realpath(expanded) != os.path.abspath(expanded))
+
+def replace_block(m):
+    prefix, body, suffix = m.group(1), m.group(2), m.group(3)
+    def replace_str(sm):
+        quote = sm.group(1)
+        val = sm.group(2)
+        for old in old_tokens:
+            if val == old or val.startswith(old + "/"):
+                rel = val[len(old):]
+                new_val = target_tpf + rel
+                found_issues.append(f"old:{val} -> {new_val}")
+                return f"{quote}{new_val}{quote}"
+        if is_symlink_path(val) and "tpf" in val:
+            real_val = os.path.realpath(os.path.expandvars(os.path.expanduser(val)))
+            found_issues.append(f"symlink:{val} (resolves {real_val}) -> {target_tpf}")
+            return f"{quote}{target_tpf}{quote}"
+        return sm.group(0)
+    new_body = re.sub(r'(["\'])([^"\']+)\1', replace_str, body)
+    return prefix + new_body + suffix
+
+new_text = block_re.sub(replace_block, text)
+
+if not found_issues:
+    print("CLEAN")
+    sys.exit(0)
+
+for item in found_issues:
+    print(f"ISSUE: {item}")
+
+if mode == "apply":
+    d = os.path.dirname(os.path.abspath(cfg_path))
+    fd, tmp = tempfile.mkstemp(prefix=".config.toml.tmp.", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tf:
+            tf.write(new_text)
+        st = os.stat(cfg_path)
+        os.chmod(tmp, st.st_mode & 0o777)
+        os.replace(tmp, cfg_path)
+        print("UPDATED")
+    except Exception:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+else:
+    print("DRY_RUN_WOULD_UPDATE")
+PY
+}
+
+step1_preflight() {
+  log "=== Step 1: Pre-flight & Offline Safety ==="
+  check_live_processes
+  checkpoint_sqlite_wal
+  scan_a4_quarantine
+  update_codex_writable_roots
+}
+
+# ---------------------------------------------------------------------------
+# Step 2: Install Binaries & Hoplon Runtime, Read-Only
+# ---------------------------------------------------------------------------
+hoplon_has_external_imports() {
+  local entry="$1"
+  if [ ! -f "$entry" ]; then
+    return 1
+  fi
+  python3 - "$entry" <<'PY'
+import re
+import sys
+
+builtins = {
+    "assert", "async_hooks", "buffer", "child_process", "cluster", "console",
+    "constants", "crypto", "dgram", "diagnostics_channel", "dns", "domain",
+    "events", "fs", "http", "http2", "https", "inspector", "module", "net",
+    "os", "path", "perf_hooks", "process", "punycode", "querystring", "readline",
+    "repl", "stream", "string_decoder", "sys", "timers", "tls", "trace_events",
+    "tty", "url", "util", "v8", "vm", "wasi", "worker_threads", "zlib",
+}
+
+text = open(sys.argv[1], "r", encoding="utf-8", errors="ignore").read()
+specs = re.findall(r"""(?:from|import)\s+['"]([^'"]+)['"]|require\(\s*['"]([^'"]+)['"]\s*\)""", text)
+for a, b in specs:
+    mod = a or b
+    if mod.startswith((".", "/", "node:")):
+        continue
+    root = mod.split("/")[0]
+    if mod.startswith("@"):
+        root = "/".join(mod.split("/")[:2])
+    if root not in builtins:
+        print(mod)
+        sys.exit(0)
+sys.exit(1)
+PY
+}
+
+unlock_bin_and_hoplon() {
+  if [ -d "$OPS_ROOT/bin" ]; then
+    if [ "$MODE" = "dry-run" ]; then
+      log "  [DRY-RUN] chmod u+w \"$OPS_ROOT/bin\" and existing binaries"
+    else
+      chmod u+w "$OPS_ROOT/bin"
+      chmod u+w "$OPS_ROOT/bin"/* 2>/dev/null || true
+    fi
+  fi
+  if [ -d "$OPS_ROOT/hoplon" ]; then
+    if [ "$MODE" = "dry-run" ]; then
+      log "  [DRY-RUN] chmod -R u+w \"$OPS_ROOT/hoplon\""
+    else
+      chmod -R u+w "$OPS_ROOT/hoplon"
+    fi
+  fi
+}
+
+lock_bin_and_hoplon() {
+  if [ "$MODE" = "dry-run" ]; then
+    log "  [DRY-RUN] chmod 0555 \"$OPS_ROOT/bin\"/* \"$OPS_ROOT/bin\""
+    log "  [DRY-RUN] chmod -R a-w \"$OPS_ROOT/hoplon\""
+  else
+    if [ -d "$OPS_ROOT/bin" ]; then
+      local f
+      for f in "$OPS_ROOT/bin"/*; do
+        [ -e "$f" ] && chmod 0555 "$f"
+      done
+      chmod 0555 "$OPS_ROOT/bin"
+    fi
+    if [ -d "$OPS_ROOT/hoplon" ]; then
+      chmod -R a-w "$OPS_ROOT/hoplon"
+    fi
+  fi
+}
+
+install_tpf_binary() {
+  log "  [2.1] Installing tpf binary into $OPS_ROOT/bin..."
+  if [ "$MODE" = "dry-run" ]; then
+    log "  [DRY-RUN] cargo install --offline --path \"$TPF_REPO\" --force --root \"$OPS_ROOT\" (fallback without --offline)"
+    log "  [DRY-RUN] rm -f \"$HOME/.cargo/bin/tpf\" \"$HOME/.cargo/bin/hoplon\""
+    return 0
+  fi
+
+  mkdir -p "$OPS_ROOT/bin"
+  if [ ! -d "$TPF_REPO" ]; then
+    log "  [WARN] TPF_REPO not found ($TPF_REPO); skipping cargo install."
+  elif ! command -v cargo >/dev/null 2>&1; then
+    log "  [WARN] cargo not found; skipping cargo install."
+  else
+    if cargo install --offline --path "$TPF_REPO" --force --root "$OPS_ROOT"; then
+      log "  [OK] cargo install --offline succeeded."
+    else
+      log "  [WARN] Offline cargo install failed; retrying without --offline..."
+      cargo install --path "$TPF_REPO" --force --root "$OPS_ROOT"
+      log "  [OK] cargo install (online fallback) succeeded."
+    fi
+  fi
+
+  rm -f "$HOME/.cargo/bin/tpf" "$HOME/.cargo/bin/hoplon"
+  log "  [OK] Removed stale ~/.cargo/bin/{tpf,hoplon} if present."
+}
+
+stage_hoplon_runtime() {
+  local dst="$OPS_ROOT/hoplon"
+  local launcher="$OPS_ROOT/bin/hoplon"
+  log "  [2.2] Staging Hoplon runtime into $dst..."
+
+  if [ ! -d "$HOPLON_REPO" ]; then
+    log "  [WARN] HOPLON_REPO not found ($HOPLON_REPO); skipping Hoplon staging."
+    return 0
+  fi
+
+  local need_node_modules=0
+  local ext_mod=""
+  if ext_mod="$(hoplon_has_external_imports "$HOPLON_REPO/dist/bin/hoplon.js" 2>/dev/null)"; then
+    need_node_modules=1
+    log "  [INFO] External import detected in dist/bin/hoplon.js ('$ext_mod'); will stage node_modules/."
+  fi
+
+  if [ "$MODE" = "dry-run" ]; then
+    log "  [DRY-RUN] Stage dist/, package.json, vendor/grammars/ -> $dst/"
+    if [ "$need_node_modules" -eq 1 ]; then
+      log "  [DRY-RUN] Stage node_modules/ -> $dst/node_modules/"
+    fi
+    log "  [DRY-RUN] Write executable launcher $launcher"
+    return 0
+  fi
+
+  mkdir -p "$dst" "$OPS_ROOT/bin"
+  [ -d "$HOPLON_REPO/dist" ] && copy_tree_contents "$HOPLON_REPO/dist" "$dst/dist"
+  [ -f "$HOPLON_REPO/package.json" ] && cp -p "$HOPLON_REPO/package.json" "$dst/package.json"
+  if [ -d "$HOPLON_REPO/vendor/grammars" ]; then
+    mkdir -p "$dst/vendor/grammars"
+    copy_tree_contents "$HOPLON_REPO/vendor/grammars" "$dst/vendor/grammars"
+  fi
+  if [ "$need_node_modules" -eq 1 ] && [ -d "$HOPLON_REPO/node_modules" ]; then
+    copy_tree_contents "$HOPLON_REPO/node_modules" "$dst/node_modules"
+  fi
+
+  local canon_ops
+  canon_ops="$(canonical_path "$OPS_ROOT")"
+  rm -f "$launcher"
+  cat > "$launcher" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+export HOPLON_GRAMMARS_DIR="${canon_ops}/hoplon/vendor/grammars"
+exec /usr/local/bin/node "${canon_ops}/hoplon/dist/bin/hoplon.js" "\$@"
+EOF
+  chmod 0755 "$launcher"
+  log "  [OK] Staged Hoplon runtime and wrote launcher $launcher."
+}
+
+copy_tpf_config() {
+  local src="$HOME/.config/tpf"
+  local dst="$OPS_ROOT/config/tpf"
+  log "  [2.3] Copying ~/.config/tpf/ -> $dst/..."
+
+  if [ ! -d "$src" ]; then
+    log "  [OK] No $src directory found."
+    return 0
+  fi
+
+  if [ "$MODE" = "dry-run" ]; then
+    [ -f "$src/config.toml" ] && log "  [DRY-RUN] cp -p \"$src/config.toml\" \"$dst/config.toml\""
+    [ -d "$src/recipes" ] && log "  [DRY-RUN] copy tree \"$src/recipes\" -> \"$dst/recipes\""
+    return 0
+  fi
+
+  mkdir -p "$dst"
+  if [ -f "$src/config.toml" ]; then
+    cp -p "$src/config.toml" "$dst/config.toml"
+  fi
+  if [ -d "$src/recipes" ]; then
+    copy_tree_contents "$src/recipes" "$dst/recipes"
+  fi
+  log "  [OK] Copied tpf config into $dst."
+}
+
+write_manifest() {
+  local manifest="$OPS_ROOT/MANIFEST.json"
+  log "  [2.4] Writing $manifest..."
+
+  if [ "$MODE" = "dry-run" ]; then
+    log "  [DRY-RUN] Write $manifest (tpf_version, binaries.{bin/tpf,bin/hoplon}.sha256, hoplon_entry_sha256, installed_at)"
+    return 0
+  fi
+
+  local tpf_bin="$OPS_ROOT/bin/tpf"
+  local hoplon_entry="$OPS_ROOT/hoplon/dist/bin/hoplon.js"
+  local hoplon_launcher="$OPS_ROOT/bin/hoplon"
+  local tpf_version="unavailable"
+  local tpf_sha="unavailable"
+  local hoplon_bin_sha="unavailable"
+  local hoplon_entry_sha="unavailable"
+  local installed_at
+  installed_at="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+
+  if [ -x "$tpf_bin" ]; then
+    tpf_version="$("$tpf_bin" --version 2>/dev/null | head -n 1 || echo "unknown")"
+    tpf_sha="$(sha256_file "$tpf_bin")"
+  fi
+  if [ -f "$hoplon_launcher" ]; then
+    hoplon_bin_sha="$(sha256_file "$hoplon_launcher")"
+  fi
+  if [ -f "$hoplon_entry" ]; then
+    hoplon_entry_sha="$(sha256_file "$hoplon_entry")"
+  fi
+
+  python3 - "$manifest" "$tpf_version" "$tpf_sha" "$hoplon_bin_sha" "$hoplon_entry_sha" "$installed_at" <<'PY'
+import json
+import sys
+
+path, tpf_version, tpf_sha, hoplon_bin_sha, hoplon_entry_sha, installed_at = sys.argv[1:7]
+data = {
+    "tpf_version": tpf_version,
+    "tpf_sha256": tpf_sha,
+    "hoplon_sha256": hoplon_bin_sha,
+    "hoplon_entry_sha256": hoplon_entry_sha,
+    "binaries": {
+        "bin/tpf": {"sha256": tpf_sha},
+        "bin/hoplon": {"sha256": hoplon_bin_sha},
+    },
+    "installed_at": installed_at,
+}
+with open(path, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+PY
+  log "  [OK] Wrote $manifest."
+}
+
+step2_install_runtime() {
+  log "=== Step 2: Install Binaries & Hoplon Runtime (Read-Only) ==="
+  unlock_bin_and_hoplon
+  install_tpf_binary
+  stage_hoplon_runtime
+  copy_tpf_config
+  write_manifest
+  lock_bin_and_hoplon
+}
+
+# ---------------------------------------------------------------------------
+# Step 3: Dot-Folder Support via $OPS_ROOT/dotfiles/
+# ---------------------------------------------------------------------------
+migrate_dotdir_sub() {
+  local tool="$1"
+  local sub="$2"
+  local src="$HOME/.${tool}/${sub}"
+  local dst="$OPS_ROOT/dotfiles/${tool}/${sub}"
+
+  if [ -L "$src" ]; then
+    local link_target
+    link_target="$(readlink "$src")"
+    local canon_link=""
+    local canon_dst=""
+    if [ -d "$src" ]; then
+      canon_link="$(canonical_path "$src")"
+    fi
+    canon_dst="$(canonical_path "$dst")"
+    if [ "$link_target" = "$dst" ] || { [ -n "$canon_link" ] && [ "$canon_link" = "$canon_dst" ]; }; then
+      log "  [OK] Symlink already correct: $src -> $link_target"
+      return 0
+    fi
+    log "  [WARN] $src is a symlink to unexpected target '$link_target' (expected '$dst'); skipping."
+    return 0
+  fi
+
+  if [ -d "$src" ]; then
+    if [ "$MODE" = "dry-run" ]; then
+      log "  [DRY-RUN] Migrate real dir $src -> $dst and replace with symlink"
+    else
+      mkdir -p "$dst" "$(dirname "$src")"
+      copy_tree_contents "$src" "$dst"
+      rm -rf "$src"
+      ln -s "$dst" "$src"
+      log "  [OK] Migrated $src -> $dst and linked $src -> $dst"
+    fi
+  elif [ ! -e "$src" ]; then
+    if [ "$MODE" = "dry-run" ]; then
+      log "  [DRY-RUN] Ensure $dst exists and create symlink $src -> $dst"
+    else
+      mkdir -p "$dst" "$(dirname "$src")"
+      ln -s "$dst" "$src"
+      log "  [OK] Created $dst and linked $src -> $dst"
+    fi
+  else
+    log "  [WARN] $src exists and is not a directory or symlink; skipping."
+  fi
+}
+
+install_sync_tool() {
+  local sync_dst="$OPS_ROOT/bin/agent-ops-sync"
+  log "  [3.3] Installing agent-ops-sync into $sync_dst..."
+
+  if [ ! -f "$SYNC_SRC" ]; then
+    log "  [WARN] agent-ops-sync.sh not found at $SYNC_SRC; skipping."
+    return 0
+  fi
+
+  if [ "$MODE" = "dry-run" ]; then
+    log "  [DRY-RUN] Unlock $OPS_ROOT/bin, install $SYNC_SRC -> $sync_dst (0555), relock $OPS_ROOT/bin"
+    log "  [DRY-RUN] Run initial sync: OPS_ROOT=\"$OPS_ROOT\" \"$sync_dst\" pull --dry-run"
+    return 0
+  fi
+
+  mkdir -p "$OPS_ROOT/bin"
+  chmod u+w "$OPS_ROOT/bin"
+  [ -e "$sync_dst" ] && chmod u+w "$sync_dst"
+  cp -p "$SYNC_SRC" "$sync_dst"
+  chmod 0555 "$sync_dst"
+  chmod 0555 "$OPS_ROOT/bin"
+  log "  [OK] Installed $sync_dst (mode 0555)."
+
+  log "  [3.4] Running initial top-level dotfile sync (pull)..."
+  OPS_ROOT="$OPS_ROOT" "$sync_dst" pull || {
+    log "  [WARN] Initial agent-ops-sync pull reported conflicts; run '$sync_dst status' to inspect."
+  }
+}
+
+step3_dotfiles() {
+  log "=== Step 3: Dot-Folder Support via \$OPS_ROOT/dotfiles/ ==="
+  log "  [3.1] Ensuring \$OPS_ROOT/dotfiles/{gemini,claude,codex}..."
+  if [ "$MODE" = "dry-run" ]; then
+    log "  [DRY-RUN] mkdir -p \"$OPS_ROOT/dotfiles/gemini\" \"$OPS_ROOT/dotfiles/claude\" \"$OPS_ROOT/dotfiles/codex\""
+  else
+    mkdir -p "$OPS_ROOT/dotfiles/gemini" "$OPS_ROOT/dotfiles/claude" "$OPS_ROOT/dotfiles/codex"
+  fi
+
+  log "  [3.2] Migrating operational subdirectories (never touches ~/.gemini/users or ~/.gemini/tasks)..."
+  migrate_dotdir_sub "gemini" "hooks"
+  migrate_dotdir_sub "gemini" "skills"
+  migrate_dotdir_sub "claude" "hooks"
+  migrate_dotdir_sub "claude" "commands"
+
+  install_sync_tool
+}
+
+main() {
+  parse_args "$@"
+  log "install-agent-ops.sh (mode=$MODE, force-online=$FORCE_ONLINE)"
+  log "  OPS_ROOT:    $OPS_ROOT"
+  log "  TPF_REPO:    $TPF_REPO"
+  log "  HOPLON_REPO: $HOPLON_REPO"
+  log ""
+
+  step1_preflight
+  log ""
+  step2_install_runtime
+  log ""
+  step3_dotfiles
+  log ""
+  log "Done (mode=$MODE)."
+}
+
+main "$@"
