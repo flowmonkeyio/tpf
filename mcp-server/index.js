@@ -24,9 +24,14 @@ const TPF_PATH =
       }).trim();
     } catch {}
     const home = process.env.TPF_HOME || process.env.HOME || '';
-    try {
-      if (statSync(`${home}/.cargo/bin/tpf`).isFile()) return `${home}/.cargo/bin/tpf`;
-    } catch {}
+    for (const candidate of [
+      `${home}/agent-ops/bin/tpf`,
+      `${home}/.cargo/bin/tpf`,
+    ]) {
+      try {
+        if (statSync(candidate).isFile()) return candidate;
+      } catch {}
+    }
     return 'tpf';
   })();
 

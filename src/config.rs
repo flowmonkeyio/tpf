@@ -7,7 +7,8 @@
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 
 /// Read an environment variable, trimming whitespace; returns `None` if unset or empty.
 pub(crate) fn non_empty_env(var: &str) -> Option<PathBuf> {
@@ -20,19 +21,92 @@ pub(crate) fn non_empty_env(var: &str) -> Option<PathBuf> {
     }
 }
 
+/// Detect a self-contained operational root (e.g. `~/agent-ops`) from an executable path
+/// shaped like `<ops_root>/bin/tpf`.
+pub fn ops_root_from_exe(exe_path: &Path) -> Option<PathBuf> {
+    let bin_dir = exe_path.parent()?;
+    if bin_dir.file_name() != Some(OsStr::new("bin")) {
+        return None;
+    }
+    let ops_root = bin_dir.parent()?;
+    if ops_root.file_name() == Some(OsStr::new("agent-ops"))
+        || ops_root.join("config/tpf").is_dir()
+        || ops_root.join("state").is_dir()
+    {
+        Some(ops_root.to_path_buf())
+    } else {
+        None
+    }
+}
+
+/// Active state isolation domain (`TPF_STATE_DOMAIN`, sanitized, default `"general"`).
+/// Rejects path separators or traversal components to guarantee strict domain isolation.
+pub fn tpf_state_domain() -> String {
+    match std::env::var("TPF_STATE_DOMAIN") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && !trimmed.contains("..")
+                && trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                trimmed.to_string()
+            } else {
+                "general".to_string()
+            }
+        }
+        Err(_) => "general".to_string(),
+    }
+}
+
+fn current_ops_root() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| ops_root_from_exe(&exe))
+}
+
 /// Base home directory for TPF paths (`TPF_HOME` > `dirs::home_dir()`).
 pub fn tpf_home_dir() -> Option<PathBuf> {
     non_empty_env("TPF_HOME").or_else(dirs::home_dir)
 }
 
-/// TPF configuration directory (`TPF_CONFIG_DIR` > `$TPF_HOME/.config/tpf`).
+/// TPF configuration directory:
+/// `TPF_CONFIG_DIR` > `$TPF_HOME/.config/tpf` > `<ops_root>/config/tpf` > `~/.config/tpf`.
 pub fn tpf_config_dir() -> Option<PathBuf> {
-    non_empty_env("TPF_CONFIG_DIR").or_else(|| tpf_home_dir().map(|h| h.join(".config/tpf")))
+    tpf_config_dir_with_exe(current_ops_root().as_deref())
 }
 
-/// TPF data directory (`TPF_DATA_DIR` > `$TPF_HOME/.local/share/tpf`).
+fn tpf_config_dir_with_exe(ops_root: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = non_empty_env("TPF_CONFIG_DIR") {
+        return Some(dir);
+    }
+    if let Some(home) = non_empty_env("TPF_HOME") {
+        return Some(home.join(".config/tpf"));
+    }
+    if let Some(root) = ops_root {
+        return Some(root.join("config/tpf"));
+    }
+    dirs::home_dir().map(|h| h.join(".config/tpf"))
+}
+
+/// TPF data directory:
+/// `TPF_DATA_DIR` > `$TPF_HOME/.local/share/tpf` > `<ops_root>/state/<domain>/tpf` > `~/.local/share/tpf`.
 pub fn tpf_data_dir() -> Option<PathBuf> {
-    non_empty_env("TPF_DATA_DIR").or_else(|| tpf_home_dir().map(|h| h.join(".local/share/tpf")))
+    tpf_data_dir_with_exe(current_ops_root().as_deref())
+}
+
+fn tpf_data_dir_with_exe(ops_root: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = non_empty_env("TPF_DATA_DIR") {
+        return Some(dir);
+    }
+    if let Some(home) = non_empty_env("TPF_HOME") {
+        return Some(home.join(".local/share/tpf"));
+    }
+    if let Some(root) = ops_root {
+        return Some(root.join("state").join(tpf_state_domain()).join("tpf"));
+    }
+    dirs::home_dir().map(|h| h.join(".local/share/tpf"))
 }
 
 /// TPF recipes directory (`TPF_RECIPES_DIR` > `$TPF_CONFIG_DIR/recipes`).
@@ -552,5 +626,50 @@ profiles = ["git_status_porcelain_v1"]
             config.unknown_profiles(),
             vec!["future_profile".to_string()]
         );
+    }
+
+    #[test]
+    fn test_ops_root_from_exe_and_state_domain() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvGuard::capture(&[
+            "TPF_HOME",
+            "TPF_CONFIG_DIR",
+            "TPF_DATA_DIR",
+            "TPF_STATE_DOMAIN",
+        ]);
+        for k in ["TPF_HOME", "TPF_CONFIG_DIR", "TPF_DATA_DIR", "TPF_STATE_DOMAIN"] {
+            std::env::remove_var(k);
+        }
+
+        let ops_exe = Path::new("/Users/tester/agent-ops/bin/tpf");
+        assert_eq!(
+            ops_root_from_exe(ops_exe),
+            Some(PathBuf::from("/Users/tester/agent-ops"))
+        );
+        assert_eq!(
+            ops_root_from_exe(Path::new("/Users/tester/.cargo/bin/tpf")),
+            None
+        );
+
+        let ops_root = Path::new("/Users/tester/agent-ops");
+        assert_eq!(
+            tpf_config_dir_with_exe(Some(ops_root)),
+            Some(PathBuf::from("/Users/tester/agent-ops/config/tpf"))
+        );
+        assert_eq!(
+            tpf_data_dir_with_exe(Some(ops_root)),
+            Some(PathBuf::from("/Users/tester/agent-ops/state/general/tpf"))
+        );
+
+        std::env::set_var("TPF_STATE_DOMAIN", "fab-isolated");
+        assert_eq!(
+            tpf_data_dir_with_exe(Some(ops_root)),
+            Some(PathBuf::from(
+                "/Users/tester/agent-ops/state/fab-isolated/tpf"
+            ))
+        );
+
+        std::env::set_var("TPF_STATE_DOMAIN", "../escape");
+        assert_eq!(tpf_state_domain(), "general");
     }
 }

@@ -18,6 +18,16 @@ fn tpf_binary_path() -> String {
         .unwrap_or_else(|| "tpf".to_string())
 }
 
+fn validate_hook_binary_path(path: &str) -> Result<()> {
+    if path.contains("/.gemini/users/") || path.contains("/.gemini/tasks/") {
+        anyhow::bail!(
+            "Refusing to install global hook pointing inside Gemini sandbox path ({}). Run `tpf init` from your canonical ~/agent-ops/bin/tpf binary.",
+            path
+        );
+    }
+    Ok(())
+}
+
 fn claude_hook_script() -> String {
     let tpf = tpf_binary_path();
     format!(
@@ -350,6 +360,7 @@ fn remove_hook_from_settings(settings_path: &Path, event_name: &str) -> Result<b
 }
 
 fn setup_claude() -> Result<String> {
+    validate_hook_binary_path(&tpf_binary_path())?;
     let home = crate::config::tpf_home_dir().context("Cannot determine home directory")?;
     let hooks_dir = home.join(".claude").join("hooks");
     let script_path = hooks_dir.join("tpf-rewrite.sh");
@@ -390,6 +401,7 @@ fn setup_claude() -> Result<String> {
 }
 
 fn setup_gemini() -> Result<String> {
+    validate_hook_binary_path(&tpf_binary_path())?;
     let home = crate::config::tpf_home_dir().context("Cannot determine home directory")?;
     let hooks_dir = home.join(".gemini").join("hooks");
     let script_path = hooks_dir.join("tpf-rewrite.sh");
@@ -1134,5 +1146,12 @@ mod tests {
         assert!(result.is_some()); // returns a message telling user to add manually
         let content = fs::read_to_string(&config_path).expect("read");
         assert!(!content.contains(CODEX_SANDBOX_MARKER_START)); // didn't modify
+    }
+
+    #[test]
+    fn test_validate_hook_binary_path() {
+        assert!(validate_hook_binary_path("/Users/alice/agent-ops/bin/tpf").is_ok());
+        assert!(validate_hook_binary_path("/Users/alice/.gemini/users/user1/ops/bin/tpf").is_err());
+        assert!(validate_hook_binary_path("/Users/alice/.gemini/tasks/run1/bin/tpf").is_err());
     }
 }
