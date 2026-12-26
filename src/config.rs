@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Read an environment variable, trimming whitespace; returns `None` if unset or empty.
 pub(crate) fn non_empty_env(var: &str) -> Option<PathBuf> {
@@ -30,9 +30,40 @@ pub fn tpf_config_dir() -> Option<PathBuf> {
     non_empty_env("TPF_CONFIG_DIR").or_else(|| tpf_home_dir().map(|h| h.join(".config/tpf")))
 }
 
-/// TPF data directory (`TPF_DATA_DIR` > `$TPF_HOME/.local/share/tpf`).
+/// TPF data directory: `TPF_DATA_DIR` > `$TPF_HOME/.local/share/tpf`
+/// > `~/.local/share/tpf/<domain>` inside a `.tpf-quarantine-domain` tree > `~/.local/share/tpf`.
 pub fn tpf_data_dir() -> Option<PathBuf> {
-    non_empty_env("TPF_DATA_DIR").or_else(|| tpf_home_dir().map(|h| h.join(".local/share/tpf")))
+    if let Some(dir) = non_empty_env("TPF_DATA_DIR") {
+        return Some(dir);
+    }
+    if let Some(home) = non_empty_env("TPF_HOME") {
+        return Some(home.join(".local/share/tpf"));
+    }
+    let base = dirs::home_dir()?.join(".local/share/tpf");
+    let domain = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| marker_domain(&cwd));
+    Some(match domain {
+        Some(domain) => base.join(domain),
+        None => base,
+    })
+}
+
+/// Domain pinned by the nearest `.tpf-quarantine-domain` file at or above `cwd`.
+/// An unreadable or invalid marker yields `quarantine`, never the shared store.
+fn marker_domain(cwd: &Path) -> Option<String> {
+    let marker = cwd
+        .ancestors()
+        .map(|dir| dir.join(".tpf-quarantine-domain"))
+        .find(|path| path.is_file())?;
+    let raw = std::fs::read_to_string(marker).unwrap_or_default();
+    let domain = raw.trim();
+    let valid = !domain.is_empty()
+        && !domain.eq_ignore_ascii_case("general")
+        && domain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    Some(if valid { domain } else { "quarantine" }.to_string())
 }
 
 /// TPF recipes directory (`TPF_RECIPES_DIR` > `$TPF_CONFIG_DIR/recipes`).
@@ -552,5 +583,24 @@ profiles = ["git_status_porcelain_v1"]
             config.unknown_profiles(),
             vec!["future_profile".to_string()]
         );
+    }
+
+    #[test]
+    fn test_marker_domain() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let nested = tmp.path().join("a/b");
+        std::fs::create_dir_all(&nested).expect("nested dirs");
+        assert_eq!(marker_domain(&nested), None);
+
+        let marker = tmp.path().join(".tpf-quarantine-domain");
+        for (content, expected) in [
+            ("fab-isolated\n", "fab-isolated"),
+            ("", "quarantine"),
+            ("general", "quarantine"),
+            ("../escape", "quarantine"),
+        ] {
+            std::fs::write(&marker, content).expect("write marker");
+            assert_eq!(marker_domain(&nested).as_deref(), Some(expected));
+        }
     }
 }
