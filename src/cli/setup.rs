@@ -93,21 +93,18 @@ cd, echo, cat, head, tail, mkdir, rm, mv, cp, chmod, pwd, export, source, set, u
 
 ### Piped commands
 
-For piped commands, set `TPF_PIPE` with the pipe part. The first command keeps exact argv (no quoting issues). The pipe runs separately.
+For piped commands, set `TPF_PIPE` with the pipe part (simple pipes to allowlisted stdin filters are also auto-rewritten by the Codex hook). The first command keeps exact argv (no quoting issues). The pipe runs separately.
 - `TPF_PIPE='head -20' TPF_LLM_TOOL={tool} tpf git log --oneline`
 - `TPF_PIPE='grep FAILED' TPF_LLM_TOOL={tool} tpf cargo test`
-- `TPF_PIPE='grep -E "PASS|FAIL" | tail -5' TPF_LLM_TOOL={tool} tpf psql "$DB" -f query.sql`
+- `TPF_PIPE='grep -E "(PASS|FAIL)" | tail -5' TPF_LLM_TOOL={tool} tpf psql "$DB" -f query.sql`
 
-### Chained commands (&&, ;)
+### Single command per call (no shell chains or redirections)
 
-Prefix each command separately. Skip ignored commands (cd, source, echo, etc.):
-- `source .env && TPF_PIPE='grep foo' TPF_LLM_TOOL={tool} tpf psql "$DB" -c "SELECT *"`
-- `cd /tmp && TPF_LLM_TOOL={tool} tpf git status`
-- `TPF_LLM_TOOL={tool} tpf cargo fmt && TPF_LLM_TOOL={tool} tpf cargo test`
-
-### What NOT to wrap
-
-Do NOT prefix: redirections (>, <), logical OR (||), background (&), or subshells ($(), backticks).
+Run one simple command per tool call (avoid `&&`, `||`, `;`, `>`, `<`, `source`, nested `sh`/`bash`/`env`, and unquoted or double-quoted `` ` `` / `$(...)`):
+- Use the tool's `workdir` parameter instead of `cd /tmp && ...`.
+- Split multi-step commands into separate calls (`TPF_LLM_TOOL={tool} tpf cargo fmt`, then `TPF_LLM_TOOL={tool} tpf cargo test`).
+- Do not append `2>&1` - TPF already merges stderr and stdout automatically.
+- Safe leading env vars (`TPF_RAW=1`, `GIT_PAGER=cat`, `RUST_LOG=...`, `NODE_ENV=...`, `NO_COLOR=1`) are allowed before `TPF_LLM_TOOL={tool} tpf`.
 
 ### Interactive approvals that require a real TTY
 
@@ -122,10 +119,9 @@ Do not combine it with `TPF_PIPE`.
 
 ### Understanding filtered output
 
-TPF may trim output (remove noise lines, cap line count). When output is truncated, you'll see a note like `[882 total lines, showing first 200]`. If you need the full unfiltered output, use `tpf exec` as a fallback which runs the command through sh -c:
-- `TPF_LLM_TOOL={tool} tpf exec 'command here'`
+TPF may trim output (remove noise lines, cap line count). When output is truncated, you'll see a note like `[882 total lines, showing first 200]` and a `[detail: tpf detail art_...]` handle. Run `TPF_LLM_TOOL={tool} tpf detail <handle>` to recover omitted lines, or pass `--raw` (`TPF_LLM_TOOL={tool} tpf --raw <cmd>`) when exact unfiltered output is required. Outside single-command hook restrictions, `TPF_LLM_TOOL={tool} tpf exec 'command here'` is also available as a shell fallback.
 
-Failed commands always save full raw output to disk — the path is shown in the error hint. When artifact storage is available, the hint also includes a `tpf detail` handle for direct retrieval."#,
+Failed commands always save full raw output to disk - the path is shown in the error hint. When artifact storage is available, the hint also includes a `tpf detail` handle for direct retrieval."#,
         tool = tool_name
     )
 }
