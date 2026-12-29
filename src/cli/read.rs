@@ -22,6 +22,20 @@ pub fn run(
         .with_context(|| format!("Failed to read file: {}", file_path))?;
 
     let start_line = offset.unwrap_or(1).max(1);
+    let total_file_lines = raw.split_terminator('\n').count();
+    // Reading an empty file from line 1 and requesting zero lines are valid.
+    // An empty page ends pagination. Do not store it or credit a read baseline.
+    if start_line > 1 && start_line > total_file_lines && limit != Some(0) {
+        let unit = if total_file_lines == 1 {
+            "line"
+        } else {
+            "lines"
+        };
+        eprintln!(
+            "tpf read: EOF ({total_file_lines} {unit}): --offset {start_line} is past the end of {file_path}"
+        );
+        return Ok(());
+    }
     let selected = select_lines(&raw, start_line, limit);
     let rendered = render_lines(&selected, start_line, numbered);
     let read_mode = resolve_read_mode(&file_path, &mode);
@@ -118,7 +132,6 @@ pub fn run(
         }
     }
 
-    let total_file_lines = raw.split_terminator('\n').count();
     let is_sliced = selected.len() < total_file_lines;
     let raw_file_tokens = crate::utils::estimate_tokens(&raw);
     let slice_tokens = crate::utils::estimate_tokens(&rendered);

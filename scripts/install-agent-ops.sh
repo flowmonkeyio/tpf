@@ -467,12 +467,20 @@ stage_hoplon_runtime() {
   local canon_ops
   canon_ops="$(canonical_path "$OPS_ROOT")"
   rm -f "$launcher"
-  cat > "$launcher" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-export HOPLON_GRAMMARS_DIR="${canon_ops}/hoplon/vendor/grammars"
-exec /usr/local/bin/node "${canon_ops}/hoplon/dist/bin/hoplon.js" "\$@"
+  {
+    printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail'
+    printf 'root=%q\n' "$canon_ops/hoplon"
+    cat <<'EOF'
+entry="$root/dist/bin/hoplon.js"
+if ! (test -f "$entry" && : < "$entry") 2>/dev/null; then
+  printf 'hoplon: cannot read %s\n' "$entry" >&2
+  printf 'In Gemini Desktop, check that this session has %s connected. If it does, verify the Hoplon build.\n' "$root" >&2
+  exit 1
+fi
+export HOPLON_GRAMMARS_DIR="$root/vendor/grammars"
+exec /usr/local/bin/node "$entry" "$@"
 EOF
+  } > "$launcher"
   chmod 0755 "$launcher"
   log "  [OK] Staged Hoplon runtime and wrote launcher $launcher."
 }
@@ -679,4 +687,6 @@ main() {
   log "Done (mode=$MODE)."
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
