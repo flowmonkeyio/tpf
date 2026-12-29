@@ -538,6 +538,27 @@ TPF_DB_PATH=/tmp/test.db tpf git status            # override SQLite tracking DB
 TPF_RAW=1 tpf python3 script.py                    # bypass output filtering/sampling while still tracking
 ```
 
+### Desktop sessions with a minimal PATH
+
+If the host starts TPF with a restricted PATH, map missing commands to exact
+absolute executable paths in your TPF config. For example, with tools installed
+in a directory available to the session, add this table at the end of the file.
+
+```toml
+[fallback_executables]
+rg = "/Users/you/tools/rg"
+"python3.12" = "/Users/you/tools/python3.12"
+hoplon = "/Users/you/tools/hoplon"
+```
+
+The table is empty by default. Only bare command names absent from all PATH
+directories use these mappings. Existing entries, including broken symlinks
+and non-executable files, retain normal OS lookup behavior. Direct commands,
+`--raw` and `--passthrough-tty` use the same lookup. Explicit paths, shell
+pipelines and the child PATH remain unchanged. Use trusted executables and
+ensure the session can read their dependencies. Paths are literal, without
+shell or tilde expansion.
+
 ## Agent Prompt
 
 Copy this block into your project's `CLAUDE.md`, `AGENTS.md`, or equivalent. Remove the MCP section if you haven't set up the MCP server.
