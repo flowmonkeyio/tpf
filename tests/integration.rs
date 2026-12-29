@@ -205,6 +205,61 @@ fn test_filter_stdin_source_cmd_tracks_metadata() {
 }
 
 #[test]
+fn test_read_past_eof_reports_offset_and_length_before_tracking() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("AGENTS.md");
+    let db = tmp.path().join("read.db");
+    let artifacts = tmp.path().join("artifacts");
+    std::fs::write(&path, "line\n".repeat(151)).unwrap();
+
+    for (flags, offset) in [(&["--raw"][..], "180"), (&[][..], "152")] {
+        let output = tpf_bin()
+            .env("TPF_DB_PATH", &db)
+            .env("TPF_ARTIFACT_DIR", &artifacts)
+            .args(flags)
+            .arg("read")
+            .arg(&path)
+            .args(["--offset", offset, "--limit", "10", "--numbered"])
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("AGENTS.md"), "{error}");
+        assert!(error.contains(&format!("--offset {offset}")), "{error}");
+        assert!(error.contains("151 lines"), "{error}");
+    }
+    assert!(!db.exists());
+    assert!(!artifacts.exists());
+}
+
+#[test]
+fn test_read_last_line_and_intentionally_empty_reads_succeed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("notes.md");
+    let read = |args: &[&str]| {
+        let output = tpf_bin()
+            .env("TPF_DB_PATH", tmp.path().join("read.db"))
+            .env("TPF_ARTIFACT_DIR", tmp.path().join("artifacts"))
+            .args(["--raw", "read"])
+            .arg(&path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        output.stdout
+    };
+
+    std::fs::write(&path, "first\nlast").unwrap();
+    assert_eq!(read(&["--offset", "2", "--limit", "10"]), b"last\n");
+    assert!(read(&["--offset", "3", "--limit", "0"]).is_empty());
+    std::fs::write(&path, "").unwrap();
+    assert!(read(&[]).is_empty());
+}
+
+#[test]
 fn test_read_tracks_read_metadata_and_numbers_lines() {
     use rusqlite::Connection;
     use tempfile::tempdir;
