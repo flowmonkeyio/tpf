@@ -214,7 +214,7 @@ tpf read config.json --offset 1 --limit 80 --raw
 
 `tpf read` keeps exact line-slice semantics, tracks read metadata separately, and routes MCP reads through the same code path. Pass `--raw` (or `TPF_RAW=1`) when you want exact un-compacted slice text while still recording read analytics.
 
-Offsets are 1-based. If a read starts past the last line, TPF exits with status `1`, leaves stdout empty, and prints the offset, file path, and line count to stderr. This also applies to `--raw`. A slice that starts on a valid line can extend past the end. Reading an empty file from line 1 or requesting `--limit 0` still succeeds.
+Offsets are 1-based. A read that starts past the last line succeeds with empty stdout, so pagination can stop on an empty page. TPF reports the offset, path, and line count on stderr, including in `--raw` mode. These requests create no read artifact or savings baseline. A valid slice may extend past the end. Reading an empty file from line 1 or requesting `--limit 0` still succeeds without an EOF notice. File access errors still return a nonzero status.
 
 For `tpf gain`, sliced reads credit token savings against the full underlying file baseline once per distinct file per session (`TPF_SESSION_ID`) or rolling 6-hour tool window (`read:sliced`), while additional slices of the same file within that window log `0` marginal savings (`read:sliced-repeat`) so multi-slice exploration never overcounts.
 

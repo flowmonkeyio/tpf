@@ -37,6 +37,8 @@ After adding it, restart your IDE so the MCP server is reloaded.
 
 Shells out to `tpf read`, so MCP and CLI reads share the same numbering, line slicing, tracking, artifact storage, and reread compression behavior.
 
+Past the last line, the text page is empty and the call succeeds. With an updated server and CLI, `structuredContent` also reports `eof: true`, `lineCount`, and the requested `offset`. Older servers continue to receive an empty page. File access failures still set `isError`.
+
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `file_path` | string | yes | Absolute path to the file |

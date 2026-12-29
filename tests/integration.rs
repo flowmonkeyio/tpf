@@ -223,15 +223,29 @@ fn test_read_past_eof_reports_offset_and_length_before_tracking() {
             .output()
             .unwrap();
 
-        assert_eq!(output.status.code(), Some(1));
+        assert!(output.status.success(), "{output:?}");
         assert!(output.stdout.is_empty());
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(error.contains("AGENTS.md"), "{error}");
-        assert!(error.contains(&format!("--offset {offset}")), "{error}");
-        assert!(error.contains("151 lines"), "{error}");
+        let notice = String::from_utf8_lossy(&output.stderr);
+        assert!(notice.contains("AGENTS.md"), "{notice}");
+        assert!(notice.contains(&format!("--offset {offset}")), "{notice}");
+        assert!(notice.contains("EOF (151 lines)"), "{notice}");
     }
     assert!(!db.exists());
     assert!(!artifacts.exists());
+}
+
+#[test]
+fn test_read_past_eof_does_not_mask_missing_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let output = tpf_bin()
+        .args(["--raw", "read"])
+        .arg(tmp.path().join("absent.md"))
+        .args(["--offset", "180", "--numbered"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Failed to read file"));
 }
 
 #[test]

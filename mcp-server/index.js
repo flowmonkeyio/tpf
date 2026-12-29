@@ -12,7 +12,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import { randomUUID } from 'crypto';
 import { readFileSync, statSync } from 'fs';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 
 const TPF_PATH =
   process.env.TPF_PATH ||
@@ -76,7 +76,20 @@ function readThroughTpf(filePath, options = {}) {
     args.push('--limit', String(options.limit));
   }
 
-  return runCommand(TPF_PATH, args, { env: tpfEnv() });
+  // Keep stdout as the exact page. Only a successful EOF notice is metadata.
+  const { error, status, stdout, stderr, signal } = spawnSync(TPF_PATH, args, {
+    env: tpfEnv(), encoding: 'utf-8', timeout: 5000,
+  });
+  if (error) throw error;
+  if (status !== 0) {
+    throw new Error(stderr.trim() || stdout.trim() || `tpf read stopped (${signal ?? status})`);
+  }
+  const result = { content: [{ type: 'text', text: stdout }] };
+  const eof = !stdout && /^tpf read: EOF \((\d+) lines?\): --offset (\d+) /m.exec(stderr);
+  if (eof) {
+    result.structuredContent = { eof: true, lineCount: Number(eof[1]), offset: Number(eof[2]) };
+  }
+  return result;
 }
 
 function detailThroughTpf(handle) {
@@ -468,13 +481,12 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
   if (name === 'tpf_read') {
     try {
-      const result = readThroughTpf(args.file_path, {
+      return readThroughTpf(args.file_path, {
         offset: args.offset,
         limit: args.limit,
         mode: 'auto',
         route: 'mcp-read',
       });
-      return { content: [{ type: 'text', text: result }] };
     } catch (e) {
       return {
         content: [{ type: 'text', text: `Error reading ${args.file_path}: ${e.message}` }],

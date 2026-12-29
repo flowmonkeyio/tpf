@@ -24,16 +24,17 @@ pub fn run(
     let start_line = offset.unwrap_or(1).max(1);
     let total_file_lines = raw.split_terminator('\n').count();
     // Reading an empty file from line 1 and requesting zero lines are valid.
-    // Reject stale offsets before storing a slice or crediting a read baseline.
+    // An empty page ends pagination. Do not store it or credit a read baseline.
     if start_line > 1 && start_line > total_file_lines && limit != Some(0) {
         let unit = if total_file_lines == 1 {
             "line"
         } else {
             "lines"
         };
-        anyhow::bail!(
-            "--offset {start_line} is past the end of {file_path} ({total_file_lines} {unit})"
+        eprintln!(
+            "tpf read: EOF ({total_file_lines} {unit}): --offset {start_line} is past the end of {file_path}"
         );
+        return Ok(());
     }
     let selected = select_lines(&raw, start_line, limit);
     let rendered = render_lines(&selected, start_line, numbered);
