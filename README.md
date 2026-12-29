@@ -538,6 +538,26 @@ TPF_DB_PATH=/tmp/test.db tpf git status            # override SQLite tracking DB
 TPF_RAW=1 tpf python3 script.py                    # bypass output filtering/sampling while still tracking
 ```
 
+### Hoplon in a desktop sandbox
+
+If the desktop session can read a tools directory but cannot read the Hoplon
+checkout, build Hoplon first. From TPF, preview and install with
+
+```sh
+./scripts/install-agent-ops.sh --hoplon-bin "$HOME/.cargo/bin"
+./scripts/install-agent-ops.sh --hoplon-bin "$HOME/.cargo/bin" --apply
+```
+
+Set `HOPLON_REPO` if the checkout is outside `~/Documents/dev/Hoplon`.
+This mode replaces only the `hoplon` launcher and its managed sibling
+`.hoplon-runtime`. Keep them together. It copies the current Node executable
+(use a standalone Node 22+ build), compiled code and grammars. With a lockfile
+it installs production packages via npm without lifecycle scripts, which may
+require network access. Otherwise it copies the installed dependencies.
+It checks the staged CLI version before replacing the runtime. Rerun after
+updating Hoplon or Node. The workspace being queried still needs its own
+session access.
+
 ## Agent Prompt
 
 Copy this block into your project's `CLAUDE.md`, `AGENTS.md`, or equivalent. Remove the MCP section if you haven't set up the MCP server.
