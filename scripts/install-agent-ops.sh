@@ -13,6 +13,7 @@ SYNC_SRC="${SYNC_SRC:-$SCRIPT_DIR/agent-ops-sync.sh}"
 
 MODE="dry-run"
 FORCE_ONLINE=0
+HOPLON_BIN=""
 
 QUARANTINE_PATTERNS=(
   "brickbuilder-ai"
@@ -22,9 +23,10 @@ QUARANTINE_PATTERNS=(
 
 usage() {
   cat <<'EOF'
-Usage: install-agent-ops.sh [--dry-run|--apply] [--force-online] [-h|--help]
+Usage: install-agent-ops.sh [--dry-run|--apply] [--force-online] [--hoplon-bin DIR] [-h|--help]
 
 Options:
+  --hoplon-bin DIR  Only install a self-contained Hoplon launcher and runtime in DIR.
   --dry-run       Preview all actions without modifying the filesystem (default).
   --apply         Execute mutations to install/migrate ~/agent-ops v2.
   --force-online  Continue even if live tpf or mcp-server processes are running.
@@ -41,6 +43,11 @@ EOF
 parse_args() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
+      --hoplon-bin)
+        [ -n "${2:-}" ] || { usage >&2; exit 2; }
+        HOPLON_BIN="$2"
+        shift
+        ;;
       --dry-run)
         MODE="dry-run"
         ;;
@@ -330,39 +337,6 @@ step1_preflight() {
 # ---------------------------------------------------------------------------
 # Step 2: Install Binaries & Hoplon Runtime, Read-Only
 # ---------------------------------------------------------------------------
-hoplon_has_external_imports() {
-  local entry="$1"
-  if [ ! -f "$entry" ]; then
-    return 1
-  fi
-  python3 - "$entry" <<'PY'
-import re
-import sys
-
-builtins = {
-    "assert", "async_hooks", "buffer", "child_process", "cluster", "console",
-    "constants", "crypto", "dgram", "diagnostics_channel", "dns", "domain",
-    "events", "fs", "http", "http2", "https", "inspector", "module", "net",
-    "os", "path", "perf_hooks", "process", "punycode", "querystring", "readline",
-    "repl", "stream", "string_decoder", "sys", "timers", "tls", "trace_events",
-    "tty", "url", "util", "v8", "vm", "wasi", "worker_threads", "zlib",
-}
-
-text = open(sys.argv[1], "r", encoding="utf-8", errors="ignore").read()
-specs = re.findall(r"""(?:from|import)\s+['"]([^'"]+)['"]|require\(\s*['"]([^'"]+)['"]\s*\)""", text)
-for a, b in specs:
-    mod = a or b
-    if mod.startswith((".", "/", "node:")):
-        continue
-    root = mod.split("/")[0]
-    if mod.startswith("@"):
-        root = "/".join(mod.split("/")[:2])
-    if root not in builtins:
-        print(mod)
-        sys.exit(0)
-sys.exit(1)
-PY
-}
 
 unlock_bin_and_hoplon() {
   if [ -d "$OPS_ROOT/bin" ]; then
@@ -404,7 +378,6 @@ install_tpf_binary() {
   log "  [2.1] Installing tpf binary into $OPS_ROOT/bin..."
   if [ "$MODE" = "dry-run" ]; then
     log "  [DRY-RUN] cargo install --offline --path \"$TPF_REPO\" --force --root \"$OPS_ROOT\" (fallback without --offline)"
-    log "  [DRY-RUN] rm -f \"$HOME/.cargo/bin/tpf\" \"$HOME/.cargo/bin/hoplon\""
     return 0
   fi
 
@@ -422,54 +395,162 @@ install_tpf_binary() {
       log "  [OK] cargo install (online fallback) succeeded."
     fi
   fi
-
-  rm -f "$HOME/.cargo/bin/tpf" "$HOME/.cargo/bin/hoplon"
-  log "  [OK] Removed stale ~/.cargo/bin/{tpf,hoplon} if present."
 }
 
-stage_hoplon_runtime() {
-  local dst="$OPS_ROOT/hoplon"
-  local launcher="$OPS_ROOT/bin/hoplon"
-  log "  [2.2] Staging Hoplon runtime into $dst..."
+retire_cargo_launchers() {
+  local old="$HOME/.cargo/bin"
+  # A desktop install is independent of agent-ops. Its paths may also be
+  # referenced from the copied TPF config. Never remove the destination itself.
+  if [ -f "$old/.hoplon-runtime/.tpf-managed" ] || [ "$old" -ef "$OPS_ROOT/bin" ]; then
+    return 0
+  fi
+  if [ "$MODE" = "dry-run" ]; then
+    log "  [DRY-RUN] Retire legacy Cargo launchers only after both replacements succeed."
+    return 0
+  fi
+  if [ -d "$TPF_REPO" ] && command -v cargo >/dev/null 2>&1 &&
+      [ -d "$HOPLON_REPO" ] && [ -x "$OPS_ROOT/bin/tpf" ] && [ -x "$OPS_ROOT/bin/hoplon" ]; then
+    "$OPS_ROOT/bin/tpf" --version >/dev/null
+    "$OPS_ROOT/bin/hoplon" --version >/dev/null
+    rm -f "$old/tpf" "$old/hoplon"
+    log "  [OK] Retired legacy Cargo launchers."
+  fi
+}
 
-  if [ ! -d "$HOPLON_REPO" ]; then
+check_hoplon_source() {
+  if [ -z "$HOPLON_BIN" ] && { [ -L "$OPS_ROOT/hoplon" ] ||
+      [ "$OPS_ROOT/hoplon" -ef "$HOPLON_REPO" ] || [ -e "$OPS_ROOT/hoplon/.git" ]; }; then
+    log "Expected a dedicated agent-ops runtime at $OPS_ROOT/hoplon" >&2
+    return 1
+  fi
+  if [ -z "$HOPLON_BIN" ] && [ ! -d "$HOPLON_REPO" ]; then
+    return 0
+  fi
+  if [ ! -f "$HOPLON_REPO/dist/bin/hoplon.js" ]; then
+    log "Build Hoplon first: missing $HOPLON_REPO/dist/bin/hoplon.js" >&2
+    return 1
+  fi
+  if [ "$MODE" = "apply" ] && ! command -v node >/dev/null 2>&1; then
+    log "Node is required to run Hoplon" >&2
+    return 1
+  fi
+}
+
+verify_hoplon_runtime() {
+  local node="$1" runtime="$2" probe="$3"
+  mkdir "$probe"
+  printf '%s' 'hoplon-install-ok' > "$probe/probe.txt"
+  # --version returns before Tree-sitter starts. Force the candidate's own
+  # grammar directory even if the checkout has working grammars elsewhere.
+  "$node" "$runtime/dist/bin/hoplon.js" query see --root "$probe" \
+    --grammars-dir "$runtime/vendor/grammars" --intent read_exact_text \
+    --target-file probe.txt --format json --no-provenance > "$probe/result.json"
+  "$node" -e '
+    const reply = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+    const file = reply.data?.data?.results?.[0];
+    if (!reply.ok || !reply.data?.ok || file?.content !== "hoplon-install-ok") {
+      throw new Error("Staged Hoplon could not read the installation probe");
+    }
+  ' "$probe/result.json"
+}
+
+# Older agent-ops installs have no ownership marker. Keep unrelated files,
+# including dotfiles, without inheriting stale dependencies or grammars.
+preserve_runtime_extras() (
+  local previous="$1" candidate="$2" path
+  shopt -s dotglob nullglob
+  for path in "$previous"/*; do
+    case "${path##*/}" in
+      dist|node_modules|package.json) continue ;;
+      vendor)
+        mkdir -p "$candidate/vendor"
+        local asset
+        for asset in "$path"/*; do
+          [ "${asset##*/}" = grammars ] || cp -Rp "$asset" "$candidate/vendor/"
+        done
+        ;;
+      *) cp -Rp "$path" "$candidate/" ;;
+    esac
+  done
+)
+
+stage_hoplon_runtime() (
+  # Bash 3.2 can unwind function locals before an EXIT trap runs. Keep
+  # the two recovery paths in this subshell for the lifetime of the trap.
+  dst="$OPS_ROOT/hoplon"
+  local bin="$OPS_ROOT/bin" node_bin stage=""
+  if [ -n "$HOPLON_BIN" ]; then
+    bin="$HOPLON_BIN"
+    dst="$bin/.hoplon-runtime"
+  fi
+  local launcher="$bin/hoplon"
+  if [ -d "$launcher" ]; then
+    log "Expected a launcher file, found a directory at $launcher" >&2
+    return 1
+  fi
+  log "  [2.2] Staging Hoplon runtime into $dst..."
+  if [ -z "$HOPLON_BIN" ] && [ ! -d "$HOPLON_REPO" ]; then
     log "  [WARN] HOPLON_REPO not found ($HOPLON_REPO); skipping Hoplon staging."
     return 0
   fi
-
-  local need_node_modules=0
-  local ext_mod=""
-  if ext_mod="$(hoplon_has_external_imports "$HOPLON_REPO/dist/bin/hoplon.js" 2>/dev/null)"; then
-    need_node_modules=1
-    log "  [INFO] External import detected in dist/bin/hoplon.js ('$ext_mod'); will stage node_modules/."
-  fi
-
   if [ "$MODE" = "dry-run" ]; then
-    log "  [DRY-RUN] Stage dist/, package.json, vendor/grammars/ -> $dst/"
-    if [ "$need_node_modules" -eq 1 ]; then
-      log "  [DRY-RUN] Stage node_modules/ -> $dst/node_modules/"
-    fi
+    log "  [DRY-RUN] Stage dist/, package.json, vendor/grammars/ and runtime dependencies."
+    [ -z "$HOPLON_BIN" ] || log "  [DRY-RUN] Include Node and verify the isolated CLI."
     log "  [DRY-RUN] Write executable launcher $launcher"
     return 0
   fi
 
-  mkdir -p "$dst" "$OPS_ROOT/bin"
-  [ -d "$HOPLON_REPO/dist" ] && copy_tree_contents "$HOPLON_REPO/dist" "$dst/dist"
-  [ -f "$HOPLON_REPO/package.json" ] && cp -p "$HOPLON_REPO/package.json" "$dst/package.json"
-  if [ -d "$HOPLON_REPO/vendor/grammars" ]; then
-    mkdir -p "$dst/vendor/grammars"
-    copy_tree_contents "$HOPLON_REPO/vendor/grammars" "$dst/vendor/grammars"
-  fi
-  if [ "$need_node_modules" -eq 1 ] && [ -d "$HOPLON_REPO/node_modules" ]; then
-    copy_tree_contents "$HOPLON_REPO/node_modules" "$dst/node_modules"
+  node_bin="$(command -v node)"
+  mkdir -p "$bin"
+  local parent
+  parent="$(canonical_path "$(dirname "$dst")")"
+  work="$(mktemp -d "$parent/.hoplon-install.XXXXXX")"
+  # Preserve the previous runtime on interruptions during replacement.
+  cleanup_stage() {
+    if [ -e "$work/launcher" ]; then
+      if [ ! -d "$work/runtime" ] && [ -d "$dst" ]; then
+        mv "$dst" "$work/rejected" || return 1
+      fi
+      if [ -d "$work/previous" ]; then
+        mv "$work/previous" "$dst" || return 1
+      fi
+    fi
+    rm -rf "$work"
+  }
+  trap cleanup_stage EXIT
+  stage="$work/runtime"
+  mkdir "$stage"
+  if [ -n "$HOPLON_BIN" ]; then
+    if [ -L "$dst" ] || { [ -e "$dst" ] && [ ! -f "$dst/.tpf-managed" ]; }; then
+      log "Refusing to replace unmanaged $dst" >&2
+      return 1
+    fi
+    cp -L "$node_bin" "$stage/node"
+    node_bin="$stage/node"
   fi
 
-  local canon_ops
-  canon_ops="$(canonical_path "$OPS_ROOT")"
-  rm -f "$launcher"
+  copy_tree_contents "$HOPLON_REPO/dist" "$stage/dist"
+  if [ -f "$HOPLON_REPO/package.json" ]; then
+    cp -p "$HOPLON_REPO/package.json" "$stage/package.json"
+  fi
+  if [ -d "$HOPLON_REPO/vendor/grammars" ]; then
+    copy_tree_contents "$HOPLON_REPO/vendor/grammars" "$stage/vendor/grammars"
+  fi
+  # The entry point imports local modules which themselves load npm packages.
+  if [ -n "$HOPLON_BIN" ] && [ -f "$HOPLON_REPO/package-lock.json" ]; then
+    cp "$HOPLON_REPO/package-lock.json" "$stage/"
+    npm ci --prefix "$stage" --cache "$work/npm-cache" --omit=dev --ignore-scripts --no-audit --no-fund
+  elif [ -d "$HOPLON_REPO/node_modules" ]; then
+    copy_tree_contents "$HOPLON_REPO/node_modules" "$stage/node_modules"
+  fi
+
   {
-    printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail'
-    printf 'root=%q\n' "$canon_ops/hoplon"
+    printf '%s\n' '#!/bin/bash' 'set -euo pipefail'
+    if [ -n "$HOPLON_BIN" ]; then
+      printf '%s\n' 'root="$(cd "$(dirname "$0")" && pwd -P)/.hoplon-runtime"' 'node_bin="$root/node"'
+    else
+      printf 'root=%q\nnode_bin=%q\n' "$(canonical_path "$dst")" "$node_bin"
+    fi
     cat <<'EOF'
 entry="$root/dist/bin/hoplon.js"
 if ! (test -f "$entry" && : < "$entry") 2>/dev/null; then
@@ -478,12 +559,23 @@ if ! (test -f "$entry" && : < "$entry") 2>/dev/null; then
   exit 1
 fi
 export HOPLON_GRAMMARS_DIR="$root/vendor/grammars"
-exec /usr/local/bin/node "$entry" "$@"
+exec "$node_bin" "$entry" "$@"
 EOF
-  } > "$launcher"
-  chmod 0755 "$launcher"
+  } > "$work/launcher"
+  chmod 0755 "$work/launcher"
+  if [ -n "$HOPLON_BIN" ]; then
+    touch "$stage/.tpf-managed"
+  elif [ -d "$dst" ]; then
+    preserve_runtime_extras "$dst" "$stage"
+  fi
+  verify_hoplon_runtime "$node_bin" "$stage" "$work/probe"
+  if [ -d "$dst" ]; then
+    mv "$dst" "$work/previous"
+  fi
+  mv "$stage" "$dst"
+  mv -f "$work/launcher" "$launcher"
   log "  [OK] Staged Hoplon runtime and wrote launcher $launcher."
-}
+)
 
 copy_tpf_config() {
   local src="$HOME/.config/tpf"
@@ -564,15 +656,15 @@ PY
   log "  [OK] Wrote $manifest."
 }
 
-step2_install_runtime() {
+step2_install_runtime() (
   log "=== Step 2: Install Binaries & Hoplon Runtime (Read-Only) ==="
+  trap lock_bin_and_hoplon EXIT
   unlock_bin_and_hoplon
   install_tpf_binary
   stage_hoplon_runtime
   copy_tpf_config
   write_manifest
-  lock_bin_and_hoplon
-}
+)
 
 # ---------------------------------------------------------------------------
 # Step 3: Dot-Folder Support via $OPS_ROOT/dotfiles/
@@ -623,7 +715,7 @@ migrate_dotdir_sub() {
   fi
 }
 
-install_sync_tool() {
+install_sync_tool() (
   local sync_dst="$OPS_ROOT/bin/agent-ops-sync"
   log "  [3.3] Installing agent-ops-sync into $sync_dst..."
 
@@ -639,18 +731,34 @@ install_sync_tool() {
   fi
 
   mkdir -p "$OPS_ROOT/bin"
+  # Like the runtime recovery paths, this must outlive function locals.
+  sync_tmp=""
+  if [ -d "$sync_dst" ]; then
+    log "Expected a sync executable at $sync_dst" >&2
+    return 1
+  fi
+  cleanup_sync() {
+    if [ -n "$sync_tmp" ]; then
+      rm -f "$sync_tmp" || log "  [WARN] Could not remove $sync_tmp" >&2
+    fi
+    chmod 0555 "$OPS_ROOT/bin"
+  }
+  trap cleanup_sync EXIT
   chmod u+w "$OPS_ROOT/bin"
-  [ -e "$sync_dst" ] && chmod u+w "$sync_dst"
-  cp -p "$SYNC_SRC" "$sync_dst"
-  chmod 0555 "$sync_dst"
+  sync_tmp="$(mktemp "$OPS_ROOT/bin/.agent-ops-sync.XXXXXX")"
+  cp -p "$SYNC_SRC" "$sync_tmp"
+  chmod 0555 "$sync_tmp"
+  mv -f "$sync_tmp" "$sync_dst"
+  sync_tmp=""
   chmod 0555 "$OPS_ROOT/bin"
+  trap - EXIT
   log "  [OK] Installed $sync_dst (mode 0555)."
 
   log "  [3.4] Running initial top-level dotfile sync (pull)..."
   OPS_ROOT="$OPS_ROOT" "$sync_dst" pull || {
     log "  [WARN] Initial agent-ops-sync pull reported conflicts; run '$sync_dst status' to inspect."
   }
-}
+)
 
 step3_dotfiles() {
   log "=== Step 3: Dot-Folder Support via \$OPS_ROOT/dotfiles/ ==="
@@ -672,6 +780,11 @@ step3_dotfiles() {
 
 main() {
   parse_args "$@"
+  check_hoplon_source
+  if [ -n "$HOPLON_BIN" ]; then
+    stage_hoplon_runtime
+    return
+  fi
   log "install-agent-ops.sh (mode=$MODE, force-online=$FORCE_ONLINE)"
   log "  OPS_ROOT:    $OPS_ROOT"
   log "  TPF_REPO:    $TPF_REPO"
@@ -683,6 +796,7 @@ main() {
   step2_install_runtime
   log ""
   step3_dotfiles
+  retire_cargo_launchers
   log ""
   log "Done (mode=$MODE)."
 }

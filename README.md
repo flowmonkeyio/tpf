@@ -507,6 +507,30 @@ That mode inherits stdin/stdout/stderr, bypasses execution-shaping and output fi
 Use it only for that initial interactive approval step. After the manifest or approval state exists, go back to normal `tpf ...` runs so TPF can filter later non-interactive executions again.
 Do not combine it with `TPF_PIPE`.
 
+## Hoplon in a desktop sandbox
+
+If the desktop session can read a tools directory but cannot read the Hoplon
+checkout, build Hoplon first. From TPF, preview and install with
+
+```sh
+./scripts/install-agent-ops.sh --hoplon-bin "$HOME/.cargo/bin"
+./scripts/install-agent-ops.sh --hoplon-bin "$HOME/.cargo/bin" --apply
+```
+
+Set `HOPLON_REPO` if the checkout is outside `~/Documents/dev/Hoplon`.
+This mode replaces only the `hoplon` launcher and its managed sibling
+`.hoplon-runtime`. Keep them together. It copies the current Node executable
+(use a standalone Node 22+ build), compiled code and grammars. With a lockfile
+it installs production packages via npm without lifecycle scripts, which may
+require network access. Otherwise it copies the installed dependencies.
+Before replacing the runtime, the installer reads a temporary file with the
+staged CLI and grammars. A failed read leaves the existing runtime in place.
+Rerun after updating Hoplon or Node. The workspace being queried still needs
+its own session access.
+
+A full agent-ops migration keeps managed desktop launchers. It retires legacy
+Cargo launchers only after migration succeeds and both replacements run.
+
 ## Configuration
 
 Optional. tpf works with zero config. Create `~/.config/tpf/config.toml` to customize:
