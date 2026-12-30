@@ -14,6 +14,7 @@ SYNC_SRC="${SYNC_SRC:-$SCRIPT_DIR/agent-ops-sync.sh}"
 MODE="dry-run"
 FORCE_ONLINE=0
 HOPLON_BIN=""
+SEED_GEMINI_GITCONFIG=0
 
 QUARANTINE_PATTERNS=(
   "brickbuilder-ai"
@@ -23,14 +24,15 @@ QUARANTINE_PATTERNS=(
 
 usage() {
   cat <<'EOF'
-Usage: install-agent-ops.sh [--dry-run|--apply] [--force-online] [--hoplon-bin DIR] [-h|--help]
+Usage: install-agent-ops.sh [--dry-run|--apply] [--force-online] [--hoplon-bin DIR] [--seed-gemini-gitconfig] [-h|--help]
 
 Options:
-  --hoplon-bin DIR  Only install a self-contained Hoplon launcher and runtime in DIR.
-  --dry-run       Preview all actions without modifying the filesystem (default).
-  --apply         Execute mutations to install/migrate ~/agent-ops v2.
-  --force-online  Continue even if live tpf or mcp-server processes are running.
-  -h, --help      Show this help message.
+  --hoplon-bin DIR           Only install a self-contained Hoplon launcher and runtime in DIR.
+  --seed-gemini-gitconfig    Opt-in: seed minimal [user] git identity into ~/.gemini/users/*/.gitconfig.
+  --dry-run                  Preview all actions without modifying the filesystem (default).
+  --apply                    Execute mutations to install/migrate ~/agent-ops v2.
+  --force-online             Continue even if live tpf or mcp-server processes are running.
+  -h, --help                 Show this help message.
 
 Environment overrides:
   OPS_ROOT      Target ops root (default: $HOME/agent-ops)
@@ -56,6 +58,9 @@ parse_args() {
         ;;
       --force-online)
         FORCE_ONLINE=1
+        ;;
+      --seed-gemini-gitconfig)
+        SEED_GEMINI_GITCONFIG=1
         ;;
       -h|--help)
         usage
@@ -778,6 +783,54 @@ step3_dotfiles() {
   install_sync_tool
 }
 
+seed_gemini_sandbox_gitconfig() {
+  log "=== Step 4 (Opt-In): Seed Minimal Git Identity in Gemini Sandbox Homes ==="
+  local host_name=""
+  local host_email=""
+  host_name="$(git config --global --get user.name 2>/dev/null || true)"
+  host_email="$(git config --global --get user.email 2>/dev/null || true)"
+  if [ -z "$host_name" ] || [ -z "$host_email" ]; then
+    log "  [WARN] Host git user.name or user.email is unset; skipping sandbox .gitconfig seed."
+    return 0
+  fi
+
+  local users_root="${GEMINI_USERS_ROOT:-$HOME/.gemini/users}"
+  if [ ! -d "$users_root" ]; then
+    log "  [OK] No $users_root directory present; nothing to seed."
+    return 0
+  fi
+
+  local user_dir
+  for user_dir in "$users_root"/*; do
+    [ -d "$user_dir" ] || continue
+    [ ! -L "$user_dir" ] || continue
+    local target_cfg="$user_dir/.gitconfig"
+    if [ -L "$target_cfg" ]; then
+      log "  [WARN] $target_cfg is a symlink; skipping."
+      continue
+    fi
+    local cur_name=""
+    local cur_email=""
+    if [ -f "$target_cfg" ]; then
+      cur_name="$(git config --file "$target_cfg" --get user.name 2>/dev/null || true)"
+      cur_email="$(git config --file "$target_cfg" --get user.email 2>/dev/null || true)"
+    fi
+    if [ -n "$cur_name" ] && [ -n "$cur_email" ]; then
+      log "  [OK] $target_cfg already defines user.name and user.email."
+      continue
+    fi
+    if [ "$MODE" = "dry-run" ]; then
+      log "  [DRY-RUN] Seed minimal [user] ($host_name <$host_email>) into $target_cfg (no credential helpers)"
+    else
+      [ -n "$cur_name" ] || git config --file "$target_cfg" user.name "$host_name"
+      [ -n "$cur_email" ] || git config --file "$target_cfg" user.email "$host_email"
+      chmod 0600 "$target_cfg" 2>/dev/null || true
+      log "  [OK] Seeded minimal [user] identity in $target_cfg."
+    fi
+  done
+  log "  [INFO] Seatbelt-safe Python venv tip: UV_PYTHON=\"\$HOME/.cargo/bin/.tpf-tools/python312/bin/python3.12\" uv venv --python \"\$UV_PYTHON\""
+}
+
 main() {
   parse_args "$@"
   check_hoplon_source
@@ -796,6 +849,10 @@ main() {
   step2_install_runtime
   log ""
   step3_dotfiles
+  if [ "$SEED_GEMINI_GITCONFIG" -eq 1 ]; then
+    log ""
+    seed_gemini_sandbox_gitconfig
+  fi
   retire_cargo_launchers
   log ""
   log "Done (mode=$MODE)."
