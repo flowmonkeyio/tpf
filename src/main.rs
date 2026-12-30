@@ -831,7 +831,12 @@ fn execute_passthrough_tty(
 ) -> Result<()> {
     let config = config::Config::load().unwrap_or_default();
     let timer = tracking::TimedExecution::start();
-    let status = std::process::Command::new(cmd_name)
+    let executable = if is_exec {
+        cmd_name
+    } else {
+        config.resolve_command(cmd_name)
+    };
+    let status = std::process::Command::new(executable)
         .args(args)
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
@@ -1119,7 +1124,8 @@ fn execute_filtered(
     let timer = tracking::TimedExecution::start();
 
     // Run the command with exact argv
-    let (stdout, stderr, exit_code) = utils::execute_command(&command_shape.cmd_name, &cmd_args)
+    let executable = config.resolve_command(&command_shape.cmd_name);
+    let (stdout, stderr, exit_code) = utils::execute_command(executable, &cmd_args)
         .with_context(|| format!("Failed to execute: {}", full_cmd))?;
 
     // If TPF_PIPE is set, pipe output through the pipe command before applying the 5MB cap.

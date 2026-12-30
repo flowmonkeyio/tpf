@@ -7,6 +7,7 @@
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -354,6 +355,8 @@ pub struct Config {
     pub learn: LearnConfig,
     #[serde(default)]
     pub execution_shaping: ExecutionShapingConfig,
+    #[serde(default)]
+    pub fallback_executables: HashMap<String, String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -434,6 +437,7 @@ impl Default for Config {
             hooks: HooksConfig::default(),
             learn: LearnConfig::default(),
             execution_shaping: ExecutionShapingConfig::default(),
+            fallback_executables: HashMap::new(),
         }
     }
 }
@@ -468,6 +472,28 @@ impl Default for HooksConfig {
 }
 
 impl Config {
+    /// Only substitute an explicitly configured, absent bare name. Do not retry
+    /// a broken interpreter, mask permission errors, or change the child's PATH.
+    pub fn resolve_command<'a>(&'a self, name: &'a str) -> &'a str {
+        let Some(target) = self.fallback_executables.get(name) else {
+            return name;
+        };
+        if Path::new(name).file_name() != Some(OsStr::new(name)) || !Path::new(target).is_absolute()
+        {
+            return name;
+        }
+        let Some(path) = std::env::var_os("PATH") else {
+            return name;
+        };
+        for dir in std::env::split_paths(&path) {
+            match dir.join(name).symlink_metadata() {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => return name,
+            }
+        }
+        target
+    }
+
     pub fn load() -> Result<Self> {
         let config_path = match Self::config_path() {
             Some(p) => p,

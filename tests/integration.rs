@@ -13,6 +13,75 @@ fn tpf_bin() -> Command {
     cmd
 }
 
+#[cfg(unix)]
+mod fallback_executables {
+    use super::tpf_bin;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use tempfile::{tempdir, TempDir};
+
+    fn fixture() -> (TempDir, Command) {
+        let dir = tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let tool = dir.path().join("installed tool");
+        fs::write(&tool, "#!/bin/sh\nprintf '%s\\n' \"$PATH\" \"$#\" \"$1\"\n").unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            &config,
+            format!(
+                "[fallback_executables]\nrg = '{0}'\n'python3.12' = '{0}'\n'./rg' = '{0}'\nrelative = './installed tool'\n",
+                tool.display()
+            ),
+        )
+        .unwrap();
+        let mut cmd = tpf_bin();
+        cmd.current_dir(dir.path())
+            .env("TPF_HOME", dir.path())
+            .env("TPF_CONFIG_PATH", config)
+            .env("PATH", dir.path());
+        (dir, cmd)
+    }
+
+    #[test]
+    fn resolves_missing_tools_without_rewriting_arguments_or_path() {
+        for args in [
+            vec!["rg", "two words"],
+            vec!["--raw", "python3.12", "two words"],
+            vec!["--passthrough-tty", "rg", "two words"],
+        ] {
+            let (dir, mut cmd) = fixture();
+            let output = cmd.args(args).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap().trim_end(),
+                format!("{}\n1\ntwo words", dir.path().display())
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_path_precedence_and_spawn_errors() {
+        let (dir, mut cmd) = fixture();
+        let rg = dir.path().join("rg");
+        fs::write(&rg, "#!/bin/sh\nexit 17\n").unwrap();
+        cmd.arg("rg");
+        assert!(!cmd.output().unwrap().status.success());
+        fs::set_permissions(&rg, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(cmd.output().unwrap().status.code(), Some(17));
+        fs::write(&rg, "#!/nonexistent/interpreter\n").unwrap();
+        assert!(!cmd.output().unwrap().status.success());
+    }
+
+    #[test]
+    fn ignores_explicit_paths_relative_targets_and_unconfigured_names() {
+        for name in ["./rg", "relative", "missing"] {
+            let (_dir, mut cmd) = fixture();
+            assert!(!cmd.arg(name).output().unwrap().status.success());
+        }
+    }
+}
+
 fn extract_detail_handle(text: &str) -> Option<String> {
     let marker = "[detail: tpf detail ";
     let start = text.find(marker)? + marker.len();
