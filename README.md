@@ -583,6 +583,39 @@ pipelines and the child PATH remain unchanged. Use trusted executables and
 ensure the session can read their dependencies. Paths are literal, without
 shell or tilde expansion.
 
+#### Node, npm and npx in Gemini Desktop
+
+If `tpf node --version` works but `tpf npm` or `tpf npx` reports
+`env: node: No such file or directory`, the launcher is asking
+`/usr/bin/env` to find Node on the desktop session's PATH. A direct
+fallback for the npm or npx script leaves that lookup unchanged.
+
+From a trusted terminal where `tpf`, `node`, `npm`, `npx` and Python 3.11+
+(`python3`) are on PATH, preview the detected paths and then apply them.
+
+```sh
+./scripts/install-agent-ops.sh --node-fallbacks
+./scripts/install-agent-ops.sh --node-fallbacks --apply
+```
+
+This standalone mode skips the full agent-ops migration. It maps `node`
+directly and puts npm and npx launchers in `~/.cargo/bin/.tpf-tools/bin`.
+Only those launchers and their children get the Node directory prepended
+to PATH. Keep that directory and the installed tools accessible to the
+desktop session. No shell profile changes are needed.
+
+Use `TPF_BIN` to select a specific TPF executable. The installer follows
+TPF's config lookup, including `TPF_CONFIG_PATH`, `TPF_CONFIG_DIR` and
+`TPF_HOME`. It checks all three versions with a minimal PATH before
+publishing the config, backs up an existing config beside it when changed,
+and refuses conflicting mappings or launchers. If a version manager moves
+the tools, review those paths before reinstalling.
+
+To verify in the desktop session, run `tpf node --version`,
+`tpf npm --version` and `tpf npx --offline -c 'node --version'`.
+Contributors can run `bash tests/node-fallbacks.sh` for the offline test
+with an isolated home and a real npm script.
+
 ## Agent Prompt
 
 Copy this block into your project's `CLAUDE.md`, `AGENTS.md`, or equivalent. Remove the MCP section if you haven't set up the MCP server.
