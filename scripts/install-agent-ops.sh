@@ -783,51 +783,320 @@ step3_dotfiles() {
   install_sync_tool
 }
 
+read_host_global_git_key() {
+  local key="$1"
+  local val=""
+  local rc=0
+  val="$(git config --global --get "$key" 2>/dev/null)" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    printf '%s' "$val"
+    return 0
+  elif [ "$rc" -eq 1 ]; then
+    return 0
+  fi
+  log "  [ERROR] Failed to read host global git config key '$key' (git config exit $rc)." >&2
+  return "$rc"
+}
+
 seed_gemini_sandbox_gitconfig() {
   log "=== Step 4 (Opt-In): Seed Minimal Git Identity in Gemini Sandbox Homes ==="
   local host_name=""
   local host_email=""
-  host_name="$(git config --global --get user.name 2>/dev/null || true)"
-  host_email="$(git config --global --get user.email 2>/dev/null || true)"
+  host_name="$(read_host_global_git_key user.name)"
+  host_email="$(read_host_global_git_key user.email)"
   if [ -z "$host_name" ] || [ -z "$host_email" ]; then
     log "  [WARN] Host git user.name or user.email is unset; skipping sandbox .gitconfig seed."
     return 0
   fi
 
   local users_root="${GEMINI_USERS_ROOT:-$HOME/.gemini/users}"
-  if [ ! -d "$users_root" ]; then
-    log "  [OK] No $users_root directory present; nothing to seed."
-    return 0
-  fi
+  HOST_GIT_NAME="$host_name" HOST_GIT_EMAIL="$host_email" \
+    python3 - "$MODE" "$users_root" <<'PY'
+import errno
+import os
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
 
-  local user_dir
-  for user_dir in "$users_root"/*; do
-    [ -d "$user_dir" ] || continue
-    [ ! -L "$user_dir" ] || continue
-    local target_cfg="$user_dir/.gitconfig"
-    if [ -L "$target_cfg" ]; then
-      log "  [WARN] $target_cfg is a symlink; skipping."
-      continue
-    fi
-    local cur_name=""
-    local cur_email=""
-    if [ -f "$target_cfg" ]; then
-      cur_name="$(git config --file "$target_cfg" --get user.name 2>/dev/null || true)"
-      cur_email="$(git config --file "$target_cfg" --get user.email 2>/dev/null || true)"
-    fi
-    if [ -n "$cur_name" ] && [ -n "$cur_email" ]; then
-      log "  [OK] $target_cfg already defines user.name and user.email."
-      continue
-    fi
-    if [ "$MODE" = "dry-run" ]; then
-      log "  [DRY-RUN] Seed minimal [user] ($host_name <$host_email>) into $target_cfg (no credential helpers)"
-    else
-      [ -n "$cur_name" ] || git config --file "$target_cfg" user.name "$host_name"
-      [ -n "$cur_email" ] || git config --file "$target_cfg" user.email "$host_email"
-      chmod 0600 "$target_cfg" 2>/dev/null || true
-      log "  [OK] Seeded minimal [user] identity in $target_cfg."
-    fi
-  done
+mode = sys.argv[1]
+users_root = sys.argv[2]
+host_name = os.environ["HOST_GIT_NAME"]
+host_email = os.environ["HOST_GIT_EMAIL"]
+
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+euid = os.geteuid()
+
+git_env = {
+    k: v
+    for k, v in os.environ.items()
+    if k
+    not in {
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_COUNT",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "HOST_GIT_NAME",
+        "HOST_GIT_EMAIL",
+    }
+    and not k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+}
+git_env["GIT_CONFIG_NOSYSTEM"] = "1"
+
+
+def fail(msg: str, code: int = 1) -> "None":
+    print(f"  [ERROR] {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def read_git_file_key(cfg_path: str, key: str, target_label: str) -> str:
+    proc = subprocess.run(
+        ["git", "config", "--file", cfg_path, "--get", key],
+        capture_output=True,
+        text=True,
+        env=git_env,
+        check=False,
+    )
+    if proc.returncode == 0:
+        return proc.stdout.rstrip("\r\n")
+    if proc.returncode == 1:
+        return ""
+    fail(
+        f"Failed to parse existing {target_label} while reading '{key}' "
+        f"(git config exit {proc.returncode}).",
+        proc.returncode,
+    )
+    return ""
+
+
+def write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        written += os.write(fd, view[written:])
+
+
+old_umask = os.umask(0o077)
+root_fd = -1
+stage_dir = ""
+try:
+    normalized_root = users_root.rstrip("/") or "/"
+    parent_dir = os.path.dirname(normalized_root)
+    if os.path.basename(parent_dir) == ".gemini":
+        try:
+            pst = os.lstat(parent_dir)
+        except FileNotFoundError:
+            print(f"  [OK] No {users_root} directory present; nothing to seed.")
+            sys.exit(0)
+        if stat.S_ISLNK(pst.st_mode):
+            fail(f"{parent_dir} is a symlink; refusing to seed sandbox .gitconfig.")
+        if not stat.S_ISDIR(pst.st_mode):
+            fail(f"{parent_dir} is not a directory; refusing to seed sandbox .gitconfig.")
+        if pst.st_uid != euid or (pst.st_mode & 0o022) != 0:
+            fail(f"{parent_dir} has unsafe ownership or group/world-writable permissions.")
+
+    try:
+        root_lst = os.lstat(normalized_root)
+    except FileNotFoundError:
+        print(f"  [OK] No {users_root} directory present; nothing to seed.")
+        sys.exit(0)
+
+    if stat.S_ISLNK(root_lst.st_mode):
+        fail(f"{users_root} is a symlink; refusing to seed sandbox .gitconfig.")
+    if not stat.S_ISDIR(root_lst.st_mode):
+        fail(f"{users_root} is not a directory; refusing to seed sandbox .gitconfig.")
+    if root_lst.st_uid != euid or (root_lst.st_mode & 0o022) != 0:
+        fail(f"{users_root} has unsafe ownership or group/world-writable permissions.")
+
+    root_fd = os.open(normalized_root, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+    root_fst = os.fstat(root_fd)
+    if (
+        not stat.S_ISDIR(root_fst.st_mode)
+        or (root_fst.st_dev, root_fst.st_ino) != (root_lst.st_dev, root_lst.st_ino)
+        or root_fst.st_uid != euid
+        or (root_fst.st_mode & 0o022) != 0
+    ):
+        fail(f"{users_root} failed descriptor ownership/mode verification.")
+
+    stage_dir = tempfile.mkdtemp(prefix="tpf-gitconfig-stage-")
+    os.chmod(stage_dir, 0o700)
+
+    for entry in sorted(os.listdir(root_fd)):
+        if entry.startswith("."):
+            continue
+        user_dir_label = os.path.join(normalized_root, entry)
+        target_label = os.path.join(user_dir_label, ".gitconfig")
+        try:
+            ust = os.lstat(entry, dir_fd=root_fd)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(ust.st_mode):
+            print(f"  [WARN] {user_dir_label} is a symlink; skipping.")
+            continue
+        if not stat.S_ISDIR(ust.st_mode):
+            continue
+        if ust.st_uid != euid or (ust.st_mode & 0o022) != 0:
+            fail(f"{user_dir_label} has unsafe ownership or group/world-writable permissions.")
+
+        user_fd = os.open(entry, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=root_fd)
+        try:
+            ufst = os.fstat(user_fd)
+            if (
+                not stat.S_ISDIR(ufst.st_mode)
+                or (ufst.st_dev, ufst.st_ino) != (ust.st_dev, ust.st_ino)
+                or ufst.st_uid != euid
+                or (ufst.st_mode & 0o022) != 0
+            ):
+                fail(f"{user_dir_label} failed descriptor ownership/mode verification.")
+
+            existing_bytes = b""
+            cur_name = ""
+            cur_email = ""
+            try:
+                cst = os.lstat(".gitconfig", dir_fd=user_fd)
+            except FileNotFoundError:
+                cst = None
+
+            if cst is not None:
+                if stat.S_ISLNK(cst.st_mode):
+                    print(f"  [WARN] {target_label} is a symlink; skipping.")
+                    continue
+                if not stat.S_ISREG(cst.st_mode):
+                    fail(f"{target_label} exists and is not a regular file.")
+                if cst.st_uid != euid:
+                    fail(f"{target_label} is not owned by the current user.")
+
+                cfg_fd = os.open(".gitconfig", os.O_RDONLY | O_NOFOLLOW, dir_fd=user_fd)
+                try:
+                    cfst = os.fstat(cfg_fd)
+                    if (
+                        not stat.S_ISREG(cfst.st_mode)
+                        or (cfst.st_dev, cfst.st_ino) != (cst.st_dev, cst.st_ino)
+                        or cfst.st_uid != euid
+                    ):
+                        fail(f"{target_label} changed unexpectedly during inspection.")
+                    chunks = []
+                    while True:
+                        chunk = os.read(cfg_fd, 65536)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                    existing_bytes = b"".join(chunks)
+                finally:
+                    os.close(cfg_fd)
+
+                probe_path = os.path.join(stage_dir, "probe.gitconfig")
+                with open(probe_path, "wb") as pf:
+                    pf.write(existing_bytes)
+                os.chmod(probe_path, 0o600)
+                cur_name = read_git_file_key(probe_path, "user.name", target_label)
+                cur_email = read_git_file_key(probe_path, "user.email", target_label)
+                os.unlink(probe_path)
+
+            if cur_name and cur_email:
+                print(f"  [OK] {target_label} already defines user.name and user.email.")
+                continue
+
+            if mode == "dry-run":
+                print(
+                    f"  [DRY-RUN] Seed minimal [user] identity from host global git config "
+                    f"into {target_label} (mode 0600, no credential helpers)"
+                )
+                continue
+
+            staged_path = os.path.join(stage_dir, "staged.gitconfig")
+            with open(staged_path, "wb") as sf:
+                sf.write(existing_bytes)
+            os.chmod(staged_path, 0o600)
+            if not cur_name:
+                subprocess.run(
+                    ["git", "config", "--file", staged_path, "user.name", host_name],
+                    check=True,
+                    env=git_env,
+                )
+            if not cur_email:
+                subprocess.run(
+                    ["git", "config", "--file", staged_path, "user.email", host_email],
+                    check=True,
+                    env=git_env,
+                )
+            with open(staged_path, "rb") as sf:
+                final_bytes = sf.read()
+            os.unlink(staged_path)
+
+            tmp_name = f".gitconfig.tmp.{os.getpid()}.{secrets.token_hex(8)}"
+            tmp_fd = os.open(
+                tmp_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW,
+                0o600,
+                dir_fd=user_fd,
+            )
+            try:
+                write_all(tmp_fd, final_bytes)
+                os.fchmod(tmp_fd, 0o600)
+                os.fsync(tmp_fd)
+                tmp_st = os.fstat(tmp_fd)
+            except BaseException:
+                os.close(tmp_fd)
+                try:
+                    os.unlink(tmp_name, dir_fd=user_fd)
+                except OSError:
+                    pass
+                raise
+            os.close(tmp_fd)
+
+            try:
+                try:
+                    pre_replace = os.lstat(".gitconfig", dir_fd=user_fd)
+                except FileNotFoundError:
+                    pre_replace = None
+                if pre_replace is not None and (
+                    stat.S_ISLNK(pre_replace.st_mode)
+                    or not stat.S_ISREG(pre_replace.st_mode)
+                    or pre_replace.st_uid != euid
+                ):
+                    fail(f"{target_label} became an unsafe target before atomic install.")
+
+                os.replace(tmp_name, ".gitconfig", src_dir_fd=user_fd, dst_dir_fd=user_fd)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name, dir_fd=user_fd)
+                except OSError:
+                    pass
+                raise
+
+            vfd = os.open(".gitconfig", os.O_RDONLY | O_NOFOLLOW, dir_fd=user_fd)
+            try:
+                vst = os.fstat(vfd)
+            finally:
+                os.close(vfd)
+            if (
+                not stat.S_ISREG(vst.st_mode)
+                or vst.st_uid != euid
+                or (vst.st_mode & 0o777) != 0o600
+                or (vst.st_dev, vst.st_ino) != (tmp_st.st_dev, tmp_st.st_ino)
+            ):
+                fail(f"{target_label} failed post-install 0600 ownership/inode verification.")
+
+            try:
+                os.fsync(user_fd)
+            except OSError as exc:
+                if exc.errno not in (errno.EINVAL, errno.EBADF, errno.ENOTSUP):
+                    raise
+            print(f"  [OK] Seeded minimal [user] identity in {target_label} (mode 0600).")
+        finally:
+            os.close(user_fd)
+finally:
+    if root_fd >= 0:
+        os.close(root_fd)
+    if stage_dir and os.path.isdir(stage_dir):
+        shutil.rmtree(stage_dir, ignore_errors=True)
+    os.umask(old_umask)
+PY
   log "  [INFO] Seatbelt-safe Python venv tip: UV_PYTHON=\"\$HOME/.cargo/bin/.tpf-tools/python312/bin/python3.12\" uv venv --python \"\$UV_PYTHON\""
 }
 
