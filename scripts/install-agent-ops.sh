@@ -11,6 +11,7 @@ HOPLON_REPO="${HOPLON_REPO:-$HOME/Documents/dev/Hoplon}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 SYNC_SRC="${SYNC_SRC:-$SCRIPT_DIR/agent-ops-sync.sh}"
 
+NODE_FALLBACKS=0
 MODE="dry-run"
 FORCE_ONLINE=0
 HOPLON_BIN=""
@@ -39,12 +40,20 @@ Environment overrides:
   TPF_REPO      Path to tpf Rust repo (default: $HOME/Documents/dev/tpf)
   HOPLON_REPO   Path to Hoplon repo (default: $HOME/Documents/dev/Hoplon)
   SYNC_SRC      Path to agent-ops-sync.sh (default: alongside this script)
+
+Standalone Node setup (requires Python 3.11+ and an installed tpf):
+  install-agent-ops.sh --node-fallbacks [--dry-run|--apply]
+  Only configure node, npm and npx for desktop sessions with a minimal PATH.
+  TPF_BIN selects the target tpf executable (default: tpf on PATH).
 EOF
 }
 
 parse_args() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
+      --node-fallbacks)
+        NODE_FALLBACKS=1
+        ;;
       --hoplon-bin)
         [ -n "${2:-}" ] || { usage >&2; exit 2; }
         HOPLON_BIN="$2"
@@ -1102,6 +1111,17 @@ PY
 
 main() {
   parse_args "$@"
+  if [ "$NODE_FALLBACKS" -eq 1 ]; then
+    local arg
+    for arg in "$@"; do
+      case "$arg" in
+        --node-fallbacks|--apply|--dry-run) ;;
+        *) echo "ERROR: --node-fallbacks is a standalone mode" >&2; return 2 ;;
+      esac
+    done
+    python3 -I -B "$SCRIPT_DIR/install-node-fallbacks.py" "$MODE"
+    return
+  fi
   check_hoplon_source
   if [ -n "$HOPLON_BIN" ]; then
     stage_hoplon_runtime
