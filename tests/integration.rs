@@ -1434,3 +1434,583 @@ fn test_tpf_home_leaves_child_home_untouched() {
     assert!(tpf_home.join(".local/share/tpf/tracking.db").exists());
     assert!(!real_home.join(".local/share/tpf").exists());
 }
+
+// ---------------------------------------------------------------------------
+// Issue 5: Sandboxed read-only TPF store silences learn warning & keeps detail/tee working
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn test_readonly_tpf_store_silences_learn_warning_and_falls_back_for_detail_and_tee() {
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::tempdir;
+
+    struct PermReset(Vec<(std::path::PathBuf, u32)>);
+    impl Drop for PermReset {
+        fn drop(&mut self) {
+            for (path, mode) in self.0.iter().rev() {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(*mode));
+            }
+        }
+    }
+
+    let tmp = tempdir().expect("tempdir");
+    let cfg_dir = tmp.path().join("cfg");
+    let ro_data = tmp.path().join("readonly_data");
+    let sandbox_tmp = tmp.path().join("sandbox_tmp");
+    let repo_dir = tmp.path().join("repo");
+
+    std::fs::create_dir_all(&cfg_dir).expect("cfg");
+    std::fs::create_dir_all(&sandbox_tmp).expect("sandbox_tmp");
+    std::fs::create_dir_all(&repo_dir).expect("repo");
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        "[tracking]\nenabled = true\n\n[learn]\nenabled = true\n",
+    )
+    .expect("write config");
+    std::fs::write(repo_dir.join(".tpf-quarantine-domain"), "fab-isolated\n")
+        .expect("write quarantine marker");
+    std::fs::write(repo_dir.join("README.md"), "line 1\nline 2\nline 3\n").expect("write readme");
+
+    // Pre-create subdirectories so `create_dir_all` succeeds on existing dirs while file writes
+    // fail with PermissionDenied (matching macOS Seatbelt workspace-write behavior).
+    let precreated = [
+        ro_data.clone(),
+        ro_data.join("learn"),
+        ro_data.join("learn/git_status"),
+        ro_data.join("tee"),
+        ro_data.join("artifacts"),
+        ro_data.join("artifacts/meta"),
+        ro_data.join("artifacts/content"),
+        ro_data.join("artifacts/sessions"),
+    ];
+    for dir in &precreated {
+        std::fs::create_dir_all(dir).expect("precreate dir");
+    }
+
+    let init = Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(&repo_dir)
+        .env("HOME", tmp.path())
+        .output()
+        .expect("git init");
+    assert!(init.status.success());
+
+    let mut reset = Vec::new();
+    for dir in precreated.iter().rev() {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555))
+            .expect("chmod readonly");
+        reset.push((dir.clone(), 0o755));
+    }
+    let _guard = PermReset(reset);
+
+    // 1. Default `tpf git status` emits zero `tpf: learn warning` on stderr
+    let git_out = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .current_dir(&repo_dir)
+        .env("HOME", tmp.path())
+        .env("TMPDIR", &sandbox_tmp)
+        .env("TPF_CONFIG_DIR", &cfg_dir)
+        .env("TPF_DATA_DIR", &ro_data)
+        .env_remove("TPF_DB_PATH")
+        .env_remove("TPF_LEARN_DIR")
+        .env_remove("TPF_TEE_DIR")
+        .env_remove("TPF_ARTIFACT_DIR")
+        .env_remove("TPF_PIPE")
+        .env_remove("TPF_RAW")
+        .args(["git", "status", "--short"])
+        .output()
+        .expect("tpf git status");
+    assert!(git_out.status.success());
+    let git_stderr = String::from_utf8_lossy(&git_out.stderr);
+    assert!(
+        !git_stderr.contains("learn warning"),
+        "unexpected learn warning on stderr: {git_stderr}"
+    );
+
+    // 2. `-v` (`--verbose`) still surfaces the learn warning for explicit diagnostics
+    let verbose_out = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .current_dir(&repo_dir)
+        .env("HOME", tmp.path())
+        .env("TMPDIR", &sandbox_tmp)
+        .env("TPF_CONFIG_DIR", &cfg_dir)
+        .env("TPF_DATA_DIR", &ro_data)
+        .env_remove("TPF_DB_PATH")
+        .env_remove("TPF_LEARN_DIR")
+        .env_remove("TPF_TEE_DIR")
+        .env_remove("TPF_ARTIFACT_DIR")
+        .env_remove("TPF_PIPE")
+        .env_remove("TPF_RAW")
+        .args(["-v", "git", "status", "--short"])
+        .output()
+        .expect("tpf -v git status");
+    assert!(verbose_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&verbose_out.stderr).contains("tpf: learn warning:"),
+        "expected verbose learn warning, got: {}",
+        String::from_utf8_lossy(&verbose_out.stderr)
+    );
+
+    // 3. `tpf read` succeeds cleanly without crashing or emitting learn warnings
+    let read_out = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .current_dir(&repo_dir)
+        .env("HOME", tmp.path())
+        .env("TMPDIR", &sandbox_tmp)
+        .env("TPF_CONFIG_DIR", &cfg_dir)
+        .env("TPF_DATA_DIR", &ro_data)
+        .env_remove("TPF_DB_PATH")
+        .env_remove("TPF_LEARN_DIR")
+        .env_remove("TPF_TEE_DIR")
+        .env_remove("TPF_ARTIFACT_DIR")
+        .env_remove("TPF_PIPE")
+        .env_remove("TPF_RAW")
+        .args(["read", "README.md", "--offset", "1", "--limit", "2"])
+        .output()
+        .expect("tpf read");
+    assert!(
+        read_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&read_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&read_out.stderr).is_empty());
+    assert!(String::from_utf8_lossy(&read_out.stdout).contains("line 1"));
+
+    // 4. Sampled command output falls back to domain-isolated temp artifact store and recovers via `tpf detail`
+    let emit_script = sandbox_tmp.join("emit140.sh");
+    let lines: String = (1..=140)
+        .map(|i| format!("echo \"sandbox-line-{:03} alpha beta gamma delta\"", i))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&emit_script, format!("#!/bin/sh\n{}\n", lines)).expect("write emit140");
+
+    let sampled = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .current_dir(&repo_dir)
+        .env("HOME", tmp.path())
+        .env("TMPDIR", &sandbox_tmp)
+        .env("TPF_CONFIG_DIR", &cfg_dir)
+        .env("TPF_DATA_DIR", &ro_data)
+        .env_remove("TPF_DB_PATH")
+        .env_remove("TPF_LEARN_DIR")
+        .env_remove("TPF_TEE_DIR")
+        .env_remove("TPF_ARTIFACT_DIR")
+        .env_remove("TPF_PIPE")
+        .env_remove("TPF_RAW")
+        .args(["sh", emit_script.to_str().expect("utf8")])
+        .output()
+        .expect("run sampled");
+    assert!(sampled.status.success());
+    assert!(String::from_utf8_lossy(&sampled.stderr).is_empty());
+    let sampled_stdout = String::from_utf8_lossy(&sampled.stdout);
+    let handle = extract_detail_handle(&sampled_stdout).unwrap_or_else(|| {
+        panic!("expected fallback detail handle, got:\n{sampled_stdout}");
+    });
+
+    let detail = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .current_dir(&repo_dir)
+        .env("HOME", tmp.path())
+        .env("TMPDIR", &sandbox_tmp)
+        .env("TPF_CONFIG_DIR", &cfg_dir)
+        .env("TPF_DATA_DIR", &ro_data)
+        .env_remove("TPF_ARTIFACT_DIR")
+        .args(["detail", &handle])
+        .output()
+        .expect("tpf detail");
+    assert!(detail.status.success());
+    let detail_stdout = String::from_utf8_lossy(&detail.stdout);
+    assert!(detail_stdout.contains("sandbox-line-001"));
+    assert!(detail_stdout.contains("sandbox-line-140"));
+
+    // 5. Failing command tee output also falls back to domain-isolated temp tee directory
+    let fail_script = sandbox_tmp.join("fail_big.sh");
+    std::fs::write(
+        &fail_script,
+        format!(
+            "#!/bin/sh\n{}\nexit 2\n",
+            "echo 'failure-payload-line-0123456789abcdef'\n".repeat(30)
+        ),
+    )
+    .expect("write fail_big");
+
+    let failed = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .current_dir(&repo_dir)
+        .env("HOME", tmp.path())
+        .env("TMPDIR", &sandbox_tmp)
+        .env("TPF_CONFIG_DIR", &cfg_dir)
+        .env("TPF_DATA_DIR", &ro_data)
+        .env_remove("TPF_DB_PATH")
+        .env_remove("TPF_LEARN_DIR")
+        .env_remove("TPF_TEE_DIR")
+        .env_remove("TPF_ARTIFACT_DIR")
+        .env_remove("TPF_TEE")
+        .env_remove("TPF_PIPE")
+        .env_remove("TPF_RAW")
+        .args(["sh", fail_script.to_str().expect("utf8")])
+        .output()
+        .expect("run failing command");
+    assert_eq!(failed.status.code(), Some(2));
+    let failed_stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        !failed_stderr.contains("learn warning"),
+        "unexpected learn warning on failing stderr: {failed_stderr}"
+    );
+    assert!(
+        failed_stderr.contains("[full output:")
+            && failed_stderr.contains("/fab-isolated-")
+            && failed_stderr.contains("/tee/"),
+        "expected domain-isolated fallback tee hint on stderr, got: {failed_stderr}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Issue 6: Large (>64 KiB and >5 MiB) TPF_PIPE JSON reads without truncation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_tpf_pipe_large_json_and_node_async_stdout_not_truncated() {
+    use tempfile::tempdir;
+
+    let has_jq = Command::new("jq")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_jq {
+        return;
+    }
+
+    let tmp = tempdir().expect("tempdir");
+    let cfg_dir = tmp.path().join("cfg");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&cfg_dir).expect("cfg");
+    std::fs::create_dir_all(&data_dir).expect("data");
+
+    // 1. Reproduce >64 KiB Node.js `process.stdout.write(...) + process.exit(0)` truncation
+    //    (matching `hoplon query see --format json` piped into `TPF_PIPE='jq ...'`).
+    let node_bin = ["/usr/local/bin/node", "/opt/homebrew/bin/node", "node"]
+        .into_iter()
+        .find(|candidate| {
+            Command::new(candidate)
+                .arg("--version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        });
+
+    if let Some(node) = node_bin {
+        let js_script = tmp.path().join("emit_hoplon_json.js");
+        std::fs::write(
+            &js_script,
+            r##"
+const payload = {
+  ok: true,
+  data: {
+    data: {
+      results: [
+        {
+          path: "docs/system/REVISED_PLAN.md",
+          content: "# Header\n" + "x".repeat(180000) + "\n## P2d object recognition and assembly matching\n#### P2d qualification checks\n"
+        }
+      ]
+    }
+  }
+};
+console.error("incidental warning on stderr that must not corrupt jq stdin");
+process.stdout.write(JSON.stringify(payload, null, 2) + "\n");
+process.exit(0);
+"##,
+        )
+        .expect("write js");
+
+        let out = Command::new(env!("CARGO_BIN_EXE_tpf"))
+            .env("TPF_CONFIG_DIR", &cfg_dir)
+            .env("TPF_DATA_DIR", &data_dir)
+            .env(
+                "TPF_PIPE",
+                r##"jq -r ".data.data.results[0].content" | grep -n "^#""##,
+            )
+            .env_remove("TPF_DB_PATH")
+            .env_remove("TPF_RAW")
+            .args([node, js_script.to_str().expect("utf8")])
+            .output()
+            .expect("run node -> TPF_PIPE jq");
+
+        assert!(
+            out.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("P2d object recognition and assembly matching"),
+            "stdout: {stdout}"
+        );
+        assert!(
+            stdout.contains("P2d qualification checks"),
+            "stdout: {stdout}"
+        );
+        assert!(
+            !stdout.contains("parse error"),
+            "jq hit parse error: {stdout}"
+        );
+    }
+
+    // 2. Multi-megabyte (>5.5 MiB) JSON payload must not be pre-truncated at 5 MiB before `TPF_PIPE`
+    let large_json = tmp.path().join("over_5mb.json");
+    let big_body = "a".repeat(5_800_000);
+    std::fs::write(
+        &large_json,
+        format!(
+            "{{\"padding\":\"{}\",\"tail_marker\":\"intact-past-5mb\"}}\n",
+            big_body
+        ),
+    )
+    .expect("write >5MB json");
+
+    let over5 = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .env("TPF_CONFIG_DIR", &cfg_dir)
+        .env("TPF_DATA_DIR", &data_dir)
+        .env("TPF_PIPE", "jq -r .tail_marker")
+        .env_remove("TPF_DB_PATH")
+        .env_remove("TPF_RAW")
+        .args([
+            "sh",
+            "-c",
+            &format!(
+                "echo 'stderr notice' >&2; cat '{}'",
+                large_json.to_str().expect("utf8")
+            ),
+        ])
+        .output()
+        .expect("run >5MB TPF_PIPE jq");
+
+    assert!(
+        over5.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&over5.stdout),
+        String::from_utf8_lossy(&over5.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&over5.stdout).trim(),
+        "intact-past-5mb"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_adversarial_partial_readonly_primary_and_symlink_sandbox_rejection() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use tempfile::tempdir;
+
+    struct PermReset(Vec<(std::path::PathBuf, u32)>);
+    impl Drop for PermReset {
+        fn drop(&mut self) {
+            for (path, mode) in self.0.iter().rev() {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(*mode));
+            }
+        }
+    }
+
+    let tmp = tempdir().expect("tempdir");
+    let my_uid = std::fs::metadata(tmp.path()).expect("uid").uid();
+    let cfg_dir = tmp.path().join("cfg");
+    let ro_data = tmp.path().join("partial_ro_data");
+    let clean_tmp = tmp.path().join("clean_tmp");
+    let poisoned_tmp = tmp.path().join("poisoned_tmp");
+    let decoy_target = tmp.path().join("decoy_target");
+    let repo_dir = tmp.path().join("repo");
+
+    for d in [
+        &cfg_dir,
+        &clean_tmp,
+        &poisoned_tmp,
+        &decoy_target,
+        &repo_dir,
+    ] {
+        std::fs::create_dir_all(d).expect("create dir");
+    }
+    std::fs::write(cfg_dir.join("config.toml"), "[tracking]\nenabled = false\n")
+        .expect("write config");
+
+    // Partial primary store: meta/ and content/ exist with a pre-existing artifact, but sessions/ is missing.
+    let meta_dir = ro_data.join("artifacts/meta");
+    let content_dir = ro_data.join("artifacts/content");
+    std::fs::create_dir_all(&meta_dir).expect("meta");
+    std::fs::create_dir_all(&content_dir).expect("content");
+    std::fs::write(
+        content_dir.join("art_preexisting.txt"),
+        "primary-recovered-line\n",
+    )
+    .expect("write content");
+    std::fs::write(
+        meta_dir.join("art_preexisting.json"),
+        r#"{
+  "handle": "art_preexisting",
+  "kind": "command",
+  "created_at": "2026-12-30T00:00:00Z",
+  "source_cmd": "git log",
+  "filter_type": "generic:summary",
+  "exit_code": 0,
+  "session_id": null,
+  "parent_handle": null,
+  "read_path": null,
+  "read_offset": null,
+  "read_limit": null,
+  "read_mode": null,
+  "content_hash": "0123456789abcdef",
+  "original_bytes": 23,
+  "stored_bytes": 23,
+  "truncated": false,
+  "content_file": "art_preexisting.txt"
+}"#,
+    )
+    .expect("write meta");
+
+    let locked = [
+        content_dir,
+        meta_dir,
+        ro_data.join("artifacts"),
+        ro_data.clone(),
+    ];
+    let mut reset = Vec::new();
+    for dir in &locked {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).expect("chmod 0555");
+        reset.push((dir.clone(), 0o755));
+    }
+    let _guard = PermReset(reset);
+
+    // 1. Pre-existing primary artifact remains readable even though `artifacts/sessions` could not be created.
+    let detail_old = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .current_dir(&repo_dir)
+        .env("TMPDIR", &clean_tmp)
+        .env("TPF_CONFIG_DIR", &cfg_dir)
+        .env("TPF_DATA_DIR", &ro_data)
+        .env_remove("TPF_ARTIFACT_DIR")
+        .args(["detail", "art_preexisting"])
+        .output()
+        .expect("detail preexisting");
+    assert!(
+        detail_old.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&detail_old.stderr)
+    );
+    assert!(String::from_utf8_lossy(&detail_old.stdout).contains("primary-recovered-line"));
+
+    // 2. Poisoned symlink at `$TMPDIR/tpf-sandbox-<uid>` is rejected: zero files written into `decoy_target`.
+    let symlink_root = poisoned_tmp.join(format!("tpf-sandbox-{my_uid}"));
+    std::os::unix::fs::symlink(&decoy_target, &symlink_root).expect("create symlink");
+
+    let emit_script = tmp.path().join("emit130.sh");
+    let lines: String = (1..=130)
+        .map(|i| format!("echo \"poison-test-{:03} alpha beta gamma delta\"", i))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&emit_script, format!("#!/bin/sh\n{}\n", lines)).expect("write emit130");
+
+    let poisoned_run = Command::new(env!("CARGO_BIN_EXE_tpf"))
+        .current_dir(&repo_dir)
+        .env("TMPDIR", &poisoned_tmp)
+        .env("TPF_CONFIG_DIR", &cfg_dir)
+        .env("TPF_DATA_DIR", &ro_data)
+        .env_remove("TPF_ARTIFACT_DIR")
+        .env_remove("TPF_TEE_DIR")
+        .env_remove("TPF_PIPE")
+        .env_remove("TPF_RAW")
+        .args(["sh", emit_script.to_str().expect("utf8")])
+        .output()
+        .expect("run with poisoned TMPDIR");
+    assert!(poisoned_run.status.success());
+    assert_eq!(
+        std::fs::read_dir(&decoy_target)
+            .expect("read decoy")
+            .count(),
+        0,
+        "symlinked sandbox root must never receive writes"
+    );
+}
+
+#[test]
+fn test_adversarial_ansi_json_and_node_tpf_pipe_stage_not_truncated() {
+    use tempfile::tempdir;
+
+    let tmp = tempdir().expect("tempdir");
+    let cfg_dir = tmp.path().join("cfg");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&cfg_dir).expect("cfg");
+    std::fs::create_dir_all(&data_dir).expect("data");
+
+    // 1. ANSI-wrapped JSON on stdout + stderr noise must still parse cleanly in `TPF_PIPE='jq ...'`.
+    let has_jq = Command::new("jq")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if has_jq {
+        let ansi_out = Command::new(env!("CARGO_BIN_EXE_tpf"))
+            .env("TPF_CONFIG_DIR", &cfg_dir)
+            .env("TPF_DATA_DIR", &data_dir)
+            .env("TPF_PIPE", "jq -r .status")
+            .env_remove("TPF_DB_PATH")
+            .env_remove("TPF_RAW")
+            .args([
+                "sh",
+                "-c",
+                "printf 'warn on stderr\\n' >&2; printf '\\033[32m{\"status\":\"clean-ansi-json\"}\\033[0m\\n'",
+            ])
+            .output()
+            .expect("run ansi json -> jq");
+        assert!(
+            ansi_out.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&ansi_out.stdout),
+            String::from_utf8_lossy(&ansi_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&ansi_out.stdout).trim(),
+            "clean-ansi-json"
+        );
+    }
+
+    // 2. Node.js inside `TPF_PIPE` emitting >64 KiB JSON + `process.exit(0)` must not truncate.
+    let node_bin = ["/usr/local/bin/node", "/opt/homebrew/bin/node", "node"]
+        .into_iter()
+        .find(|candidate| {
+            Command::new(candidate)
+                .arg("--version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        });
+    if let Some(node) = node_bin {
+        let pipe_js = tmp.path().join("pipe_emit_big.js");
+        std::fs::write(
+            &pipe_js,
+            r##"
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (c) => { buf += c; });
+process.stdin.on("end", () => {
+  const out = JSON.stringify({ echo: buf.trim(), pad: "z".repeat(140000), end: "tail-ok" });
+  process.stdout.write(out + "\n");
+  process.exit(0);
+});
+"##,
+        )
+        .expect("write pipe_js");
+
+        let pipe_cmd = format!("'{}' '{}'", node, pipe_js.to_str().expect("utf8"));
+        let out = Command::new(env!("CARGO_BIN_EXE_tpf"))
+            .env("TPF_CONFIG_DIR", &cfg_dir)
+            .env("TPF_DATA_DIR", &data_dir)
+            .env("TPF_PIPE", &pipe_cmd)
+            .env_remove("TPF_DB_PATH")
+            .env_remove("TPF_RAW")
+            .args(["echo", "hello-pipe"])
+            .output()
+            .expect("run node inside TPF_PIPE");
+        assert!(out.status.success());
+        let parsed: serde_json::Value = serde_json::from_str(&String::from_utf8_lossy(&out.stdout))
+            .expect("TPF_PIPE Node >64 KiB JSON output must remain valid");
+        assert_eq!(parsed["echo"], "hello-pipe");
+        assert_eq!(parsed["end"], "tail-ok");
+    }
+}

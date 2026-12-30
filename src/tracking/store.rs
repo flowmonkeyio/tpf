@@ -318,10 +318,12 @@ pub struct RecordInput<'a> {
 impl Tracker {
     pub fn new(db_path: &Path) -> Result<Self> {
         if let Some(parent) = db_path.parent() {
+            #[cfg(unix)]
+            let parent_existed = parent.exists();
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("Failed to create DB directory: {}", parent.display()))?;
             #[cfg(unix)]
-            {
+            if !parent_existed {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
             }

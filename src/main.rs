@@ -880,52 +880,25 @@ fn execute_passthrough_tty(
 
 /// Pipe input through a shell command, returning (output, exit_code).
 fn pipe_through(input: &str, pipe_cmd: &str) -> Result<(String, i32)> {
-    use std::io::Write;
-    let mut child = std::process::Command::new("sh")
-        .args(["-c", pipe_cmd])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .with_context(|| format!("Failed to spawn pipe: {}", pipe_cmd))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        // Write in a thread to avoid deadlock if pipe command's buffer fills
-        let input_bytes = input.as_bytes().to_vec();
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(&input_bytes);
-        });
-    }
-
-    let output = child
-        .wait_with_output()
-        .with_context(|| format!("Failed to wait on pipe: {}", pipe_cmd))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    let code = output.status.code().unwrap_or(-1);
-
-    // Combine pipe's stderr with its stdout (stderr first, same as normal path)
-    let combined = if !stderr.is_empty() && !stdout.is_empty() {
-        format!("{}\n{}", stderr, stdout)
-    } else if !stderr.is_empty() {
-        stderr
-    } else {
-        stdout
-    };
-
+    let (stdout, stderr, code) =
+        utils::execute_command_with_stdin("sh", &["-c", pipe_cmd], Some(input.as_bytes()))
+            .with_context(|| format!("Failed to execute pipe: {}", pipe_cmd))?;
+    let combined = merge_streams(stdout, stderr);
     Ok((combined, code))
 }
 
-fn combine_output(stdout: String, stderr: String) -> String {
-    const MAX_OUTPUT_SIZE: usize = 5 * 1024 * 1024;
-    let mut raw = if !stderr.is_empty() && !stdout.is_empty() {
+fn merge_streams(stdout: String, stderr: String) -> String {
+    if !stderr.is_empty() && !stdout.is_empty() {
         format!("{}\n{}", stderr, stdout)
     } else if !stderr.is_empty() {
         stderr
     } else {
         stdout
-    };
+    }
+}
+
+fn cap_output_size(mut raw: String) -> String {
+    const MAX_OUTPUT_SIZE: usize = 5 * 1024 * 1024;
     if raw.len() > MAX_OUTPUT_SIZE {
         let mut end = MAX_OUTPUT_SIZE;
         while end > 0 && !raw.is_char_boundary(end) {
@@ -935,6 +908,10 @@ fn combine_output(stdout: String, stderr: String) -> String {
         raw.push_str("\n... (output truncated at 5MB by tpf)");
     }
     raw
+}
+
+fn combine_output(stdout: String, stderr: String) -> String {
+    cap_output_size(merge_streams(stdout, stderr))
 }
 
 fn process_output(
@@ -1027,12 +1004,13 @@ fn process_output(
     }
 
     if capture::learn::is_active_with_config(config) {
-        capture::learn::capture(
+        capture::learn::capture_with_verbosity(
             &context.source_cmd,
             &result.raw,
             &filtered,
             &filter_type,
             context.exit_code,
+            verbose,
         );
     }
 
@@ -1144,10 +1122,27 @@ fn execute_filtered(
     let (stdout, stderr, exit_code) = utils::execute_command(&command_shape.cmd_name, &cmd_args)
         .with_context(|| format!("Failed to execute: {}", full_cmd))?;
 
-    // If TPF_PIPE is set, pipe combined output through the pipe command
+    // If TPF_PIPE is set, pipe output through the pipe command before applying the 5MB cap.
+    // When stdout (after ANSI stripping) is a valid JSON/NDJSON payload, feed clean JSON
+    // stdout to the pipe without child stderr so neither ANSI escapes nor incidental stderr
+    // warnings corrupt structured JSON pipelines (e.g. `jq`).
     let (final_output, pipe_exit_code) = if let Some(ref pipe) = pipe_cmd {
-        let combined = combine_output(stdout, stderr);
-        pipe_through(&combined, pipe)?
+        let stdout_clean = utils::strip_ansi(&stdout);
+        let stdout_is_json =
+            !stdout_clean.is_empty() && filter::generic::is_json_payload(&stdout_clean);
+        if stdout_is_json {
+            let (piped_out, code) = pipe_through(&stdout_clean, pipe)?;
+            let merged = if !stderr.is_empty() && (exit_code != 0 || code != 0) {
+                merge_streams(piped_out, stderr)
+            } else {
+                piped_out
+            };
+            (cap_output_size(merged), code)
+        } else {
+            let merged = merge_streams(stdout, stderr);
+            let (piped_out, code) = pipe_through(&merged, pipe)?;
+            (cap_output_size(piped_out), code)
+        }
     } else {
         let code = exit_code;
         (combine_output(stdout, stderr), code)

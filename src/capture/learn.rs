@@ -18,9 +18,10 @@ fn learn_dir() -> Option<PathBuf> {
 
 /// Derive a directory name from a command: "git status" → "git_status", "git log --stat -3" → "git_log"
 fn command_slug(cmd: &str) -> String {
-    let words: Vec<&str> = cmd.split_whitespace().collect();
+    let normalized = crate::filter::context::normalize_source_command(cmd);
+    let words: Vec<&str> = normalized.split_whitespace().collect();
     // Take first two words max (command + subcommand), skip flags
-    let parts: Vec<&str> = words
+    let mut parts: Vec<&str> = words
         .iter()
         .filter(|w| !w.starts_with('-'))
         .take(2)
@@ -28,6 +29,9 @@ fn command_slug(cmd: &str) -> String {
         .collect();
     if parts.is_empty() {
         return "unknown".to_string();
+    }
+    if let Some(base) = parts[0].rsplit('/').next().filter(|s| !s.is_empty()) {
+        parts[0] = base;
     }
     parts
         .join("_")
@@ -77,9 +81,23 @@ struct CaptureEntry {
     model: String,
 }
 
-pub fn capture(command: &str, raw: &str, filtered: &str, filter_type: &str, exit_code: i32) {
+#[cfg(test)]
+fn capture(command: &str, raw: &str, filtered: &str, filter_type: &str, exit_code: i32) {
+    capture_with_verbosity(command, raw, filtered, filter_type, exit_code, false);
+}
+
+pub fn capture_with_verbosity(
+    command: &str,
+    raw: &str,
+    filtered: &str,
+    filter_type: &str,
+    exit_code: i32,
+    verbose: bool,
+) {
     if let Err(e) = try_capture(command, raw, filtered, filter_type, exit_code) {
-        eprintln!("tpf: learn warning: {}", e);
+        if verbose {
+            eprintln!("tpf: learn warning: {}", e);
+        }
     }
 }
 
@@ -93,12 +111,20 @@ fn try_capture(
     let base = learn_dir().ok_or_else(|| anyhow::anyhow!("no home dir"))?;
     let slug = command_slug(command);
     let cmd_dir = base.join(&slug);
+    #[cfg(unix)]
+    let base_existed = base.exists();
+    #[cfg(unix)]
+    let cmd_dir_existed = cmd_dir.exists();
     std::fs::create_dir_all(&cmd_dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700));
-        let _ = std::fs::set_permissions(&cmd_dir, std::fs::Permissions::from_mode(0o700));
+        if !base_existed {
+            let _ = std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700));
+        }
+        if !cmd_dir_existed {
+            let _ = std::fs::set_permissions(&cmd_dir, std::fs::Permissions::from_mode(0o700));
+        }
     }
 
     let input_tokens = estimate_tokens(raw);
@@ -441,5 +467,17 @@ mod tests {
 
         // Clean up
         let _ = std::fs::remove_dir_all(&cmd_dir);
+    }
+
+    #[test]
+    fn test_command_slug_strips_env_prefixes_and_binary_paths() {
+        assert_eq!(
+            command_slug("CI=true SECRET=hidden git remote get-url origin"),
+            "git_remote"
+        );
+        assert_eq!(
+            command_slug("sudo env RUST_LOG=debug /Users/alice/.cargo/bin/hoplon query see"),
+            "hoplon_query"
+        );
     }
 }

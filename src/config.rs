@@ -134,6 +134,180 @@ fn marker_domain(cwd: &Path) -> Option<String> {
     Some(if valid { domain } else { "quarantine" }.to_string())
 }
 
+/// Active domain for isolating state across general and quarantined trees.
+/// Checks `TPF_STATE_DOMAIN` first (when explicitly set and non-default), then
+/// `.tpf-quarantine-domain` markers, defaulting to `"general"`.
+pub fn active_isolation_domain() -> String {
+    if non_empty_env("TPF_STATE_DOMAIN").is_some() {
+        let domain = tpf_state_domain();
+        if domain != "general" {
+            return domain;
+        }
+    }
+    if let Some(marker) = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| marker_domain(&cwd))
+    {
+        return marker;
+    }
+    tpf_state_domain()
+}
+
+#[cfg(unix)]
+fn current_euid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::OnceLock;
+
+    static EUID: OnceLock<Option<u32>> = OnceLock::new();
+    *EUID.get_or_init(|| {
+        // A freshly created unlinked tempfile always carries the process's kernel euid.
+        if let Ok(file) = tempfile::tempfile() {
+            if let Ok(meta) = file.metadata() {
+                return Some(meta.uid());
+            }
+        }
+        dirs::home_dir()
+            .and_then(|h| std::fs::metadata(h).ok())
+            .map(|m| m.uid())
+    })
+}
+
+fn current_user_tag() -> String {
+    #[cfg(unix)]
+    if let Some(uid) = current_euid() {
+        return uid.to_string();
+    }
+    std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .ok()
+        .map(|u| {
+            u.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect::<String>()
+        })
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| "default".to_string())
+}
+
+fn explicit_data_store_suffix() -> Option<String> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let explicit = non_empty_env("TPF_DATA_DIR").or_else(|| non_empty_env("TPF_HOME"))?;
+    let mut hasher = DefaultHasher::new();
+    explicit.hash(&mut hasher);
+    Some(format!("{:08x}", hasher.finish() as u32))
+}
+
+pub(crate) fn sandbox_fallback_root() -> PathBuf {
+    std::env::temp_dir().join(format!("tpf-sandbox-{}", current_user_tag()))
+}
+
+/// Per-user, domain-isolated sandbox fallback root under `std::env::temp_dir()`.
+/// Used for ephemeral recovery artifacts and failure tee logs when the primary
+/// data directory is read-only inside a `workspace-write` sandbox.
+pub fn sandbox_fallback_data_dir() -> PathBuf {
+    let domain = active_isolation_domain();
+    let scoped_domain = match explicit_data_store_suffix() {
+        Some(suffix) => format!("{}-{}", domain, suffix),
+        None => domain,
+    };
+    sandbox_fallback_root().join(scoped_domain)
+}
+
+/// Creates and validates a private (`0o700`), user-owned, non-symlink directory tree
+/// rooted under `sandbox_fallback_root()`, rejecting `/tmp` symlink or ownership squatting.
+pub(crate) fn ensure_private_sandbox_dir(target: &Path) -> std::io::Result<()> {
+    let root = sandbox_fallback_root();
+    let rel = target.strip_prefix(&root).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "sandbox fallback target lies outside sandbox_fallback_root",
+        )
+    })?;
+
+    #[cfg(unix)]
+    {
+        let expected_uid = current_euid();
+        ensure_private_component(&root, expected_uid)?;
+        let mut cur = root;
+        for comp in rel.components() {
+            cur.push(comp);
+            ensure_private_component(&cur, expected_uid)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = rel;
+        std::fs::create_dir_all(target)
+    }
+}
+
+#[cfg(unix)]
+fn ensure_private_component(dir: &Path, expected_uid: Option<u32>) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    match builder.create(dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing non-directory or symlink sandbox path: {}",
+                dir.display()
+            ),
+        ));
+    }
+    if let Some(uid) = expected_uid {
+        if meta.uid() != uid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing sandbox path owned by uid {} (expected {}): {}",
+                    meta.uid(),
+                    uid,
+                    dir.display()
+                ),
+            ));
+        }
+    }
+    if (meta.mode() & 0o077) != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        let recheck = std::fs::symlink_metadata(dir)?;
+        if (recheck.mode() & 0o077) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("unable to enforce 0700 on sandbox path: {}", dir.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn is_io_permission_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+    )
+}
+
+pub(crate) fn is_storage_permission_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(is_io_permission_error)
+    })
+}
+
 /// TPF recipes directory (`TPF_RECIPES_DIR` > `$TPF_CONFIG_DIR/recipes`).
 pub fn recipes_dir() -> Option<PathBuf> {
     non_empty_env("TPF_RECIPES_DIR").or_else(|| tpf_config_dir().map(|d| d.join("recipes")))

@@ -5,7 +5,6 @@
 //! A hint path is printed to stderr so the user can retrieve the full output.
 
 use chrono::Local;
-use std::path::PathBuf;
 
 use crate::config::TeeConfig;
 
@@ -50,12 +49,65 @@ fn write_tee_file(
     exit_code: i32,
     config: &TeeConfig,
 ) -> Option<TeeCapture> {
-    let tee_dir = crate::config::tee_dir()?;
-    std::fs::create_dir_all(&tee_dir).ok()?;
+    let primary_dir = crate::config::tee_dir()?;
+    match write_tee_file_in_dir(
+        &primary_dir,
+        raw,
+        command_slug,
+        source_cmd,
+        exit_code,
+        config,
+    ) {
+        Ok(capture) => Some(capture),
+        Err(err)
+            if crate::config::non_empty_env("TPF_TEE_DIR").is_none()
+                && crate::config::is_io_permission_error(&err) =>
+        {
+            let fallback_dir = crate::config::sandbox_fallback_data_dir().join("tee");
+            if fallback_dir == primary_dir {
+                return None;
+            }
+            crate::config::ensure_private_sandbox_dir(&fallback_dir).ok()?;
+            write_tee_file_in_dir(
+                &fallback_dir,
+                raw,
+                command_slug,
+                source_cmd,
+                exit_code,
+                config,
+            )
+            .ok()
+        }
+        Err(_) => None,
+    }
+}
+
+fn write_tee_file_in_dir(
+    tee_dir: &std::path::Path,
+    raw: &str,
+    command_slug: &str,
+    source_cmd: &str,
+    exit_code: i32,
+    config: &TeeConfig,
+) -> std::io::Result<TeeCapture> {
     #[cfg(unix)]
-    {
+    let parent_existed = tee_dir.parent().map(|p| p.exists()).unwrap_or(true);
+    #[cfg(unix)]
+    let tee_existed = tee_dir.exists();
+
+    #[cfg(unix)]
+    if let Some(parent) = tee_dir.parent() {
+        let _ = std::fs::create_dir_all(parent);
+        if !parent_existed {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    std::fs::create_dir_all(tee_dir)?;
+    #[cfg(unix)]
+    if !tee_existed {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tee_dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(tee_dir, std::fs::Permissions::from_mode(0o700));
     }
 
     let sanitized_slug: String = command_slug
@@ -85,7 +137,7 @@ fn write_tee_file(
         raw
     };
 
-    std::fs::write(&path, content).ok()?;
+    std::fs::write(&path, content)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -93,7 +145,7 @@ fn write_tee_file(
     }
 
     // Rotate: keep only last max_files
-    rotate_tee_files(&tee_dir, config.max_files);
+    rotate_tee_files(tee_dir, config.max_files);
 
     let artifact_handle = crate::artifacts::ArtifactStore::open().and_then(|store| {
         store
@@ -123,13 +175,13 @@ fn write_tee_file(
         hint.push_str(&crate::artifacts::detail_hint(handle));
     }
 
-    Some(TeeCapture {
+    Ok(TeeCapture {
         hint,
         artifact_handle,
     })
 }
 
-fn rotate_tee_files(tee_dir: &PathBuf, max_files: usize) {
+fn rotate_tee_files(tee_dir: &std::path::Path, max_files: usize) {
     if let Ok(entries) = std::fs::read_dir(tee_dir) {
         let mut files: Vec<_> = entries
             .filter_map(|e| e.ok())

@@ -61,7 +61,7 @@ pub fn run(
         };
     let parent_handle = previous_state.as_ref().map(|state| state.handle.clone());
     let current_artifact = if let Some(store) = store.as_ref() {
-        let meta = store.store_text(crate::artifacts::StoreRequest {
+        match store.store_text(crate::artifacts::StoreRequest {
             kind: "read",
             source_cmd: &context.source_cmd,
             content: &rendered,
@@ -76,12 +76,27 @@ pub fn run(
             read_mode: Some(&read_mode),
             content_hash: Some(&rendered_hash),
             max_bytes: None,
-        })?;
-        if let Some(session_id) = context.session_id.as_deref() {
-            let _ = store.update_read_state(session_id, &read_key, &meta.handle, &rendered_hash);
+        }) {
+            Ok(meta) => {
+                if let Some(session_id) = context.session_id.as_deref() {
+                    let _ = store.update_read_state(
+                        session_id,
+                        &read_key,
+                        &meta.handle,
+                        &rendered_hash,
+                    );
+                }
+                context =
+                    context.with_artifact_metadata(meta.handle.clone(), parent_handle.clone());
+                Some(meta)
+            }
+            Err(err) => {
+                if verbose {
+                    eprintln!("tpf read: failed to persist artifact: {:#}", err);
+                }
+                None
+            }
         }
-        context = context.with_artifact_metadata(meta.handle.clone(), parent_handle.clone());
-        Some(meta)
     } else {
         None
     };
@@ -174,12 +189,13 @@ pub fn run(
     }
 
     if crate::capture::learn::is_active_with_config(&config) {
-        crate::capture::learn::capture(
+        crate::capture::learn::capture_with_verbosity(
             &context.source_cmd,
             &rendered,
             &filtered,
             &effective_filter_type,
             context.exit_code,
+            verbose,
         );
     }
 
