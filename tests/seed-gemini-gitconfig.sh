@@ -3,8 +3,9 @@
 set -euo pipefail
 
 # Scrub ambient Git and installer environment variables so developer shells cannot leak state (F17).
-unset GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_NOSYSTEM GIT_CONFIG_COUNT \
-  GIT_DIR GIT_WORK_TREE GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL \
+unset GIT_CONFIG GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_NOSYSTEM GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS \
+  GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_TEMPLATE_DIR \
+  GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL \
   GEMINI_USERS_ROOT XDG_CONFIG_HOME
 while IFS= read -r var_name; do
   [ -n "$var_name" ] && unset "$var_name"
@@ -83,6 +84,7 @@ bash -c '
 ' test "$installer" > "$tmp/apply.out"
 
 test -f "$HOME/.gemini/users/user1/.gitconfig"
+grep -Fq 'uv venv --python "$HOME/.cargo/bin/.tpf-tools/python312/bin/python3.12"' "$tmp/apply.out"
 test "$(git config --file "$HOME/.gemini/users/user1/.gitconfig" --get user.name)" = "Test Sandbox Owner"
 test "$(git config --file "$HOME/.gemini/users/user1/.gitconfig" --get user.email)" = "sandbox-owner@example.test"
 if git config --file "$HOME/.gemini/users/user1/.gitconfig" --get credential.helper >/dev/null 2>&1; then
@@ -196,3 +198,131 @@ if GEMINI_USERS_ROOT="$tmp/world_writable_root" bash -c '
   echo "Expected world-writable GEMINI_USERS_ROOT to fail closed" >&2
   exit 1
 fi
+
+seed_fixture() {
+  GEMINI_USERS_ROOT="$1" bash -c '
+    source "$1"
+    MODE="$2"
+    seed_gemini_sandbox_gitconfig
+  ' test "$installer" "${2:-apply}"
+}
+
+# Read both host global files and trusted relative includes. Never seed a
+# repository-local or command-line identity, even when run inside a checkout.
+host="$tmp/host"
+mkdir -p "$host/xdg/git" "$tmp/host-users/agent"
+chmod 0700 "$tmp/host-users" "$tmp/host-users/agent"
+printf '[user]\n name = Global Agent\n email = fallback@example.test\n' > "$host/xdg/git/config"
+printf '[include]\n path = identity.gitconfig\n' > "$host/.gitconfig"
+printf '[user]\n email = included@example.test\n' > "$host/identity.gitconfig"
+git init -q "$tmp/local"
+git config --file "$tmp/local/.git/config" user.name "Local Agent"
+(
+  cd "$tmp/local"
+  mkdir "time:stamp"
+  TMPDIR="$PWD/time:stamp" HOME="$host" XDG_CONFIG_HOME="$host/xdg" GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0=user.email GIT_CONFIG_VALUE_0=override@example.test \
+    seed_fixture "$tmp/host-users" > "$tmp/host.out"
+)
+seeded="$tmp/host-users/agent/.gitconfig"
+test "$(git config --file "$seeded" --get user.name)" = "Global Agent"
+test "$(git config --file "$seeded" --get user.email)" = "included@example.test"
+
+# A disabled or explicitly selected global config takes precedence over HOME.
+rm "$seeded"
+GIT_CONFIG_GLOBAL=/dev/null seed_fixture "$tmp/host-users" > "$tmp/disabled.out"
+test ! -e "$seeded"
+grep -Fq "Host git user.name or user.email is unset" "$tmp/disabled.out"
+(
+  cd "$host"
+  GIT_CONFIG_GLOBAL=xdg/git/config seed_fixture "$tmp/host-users" > "$tmp/selected.out"
+)
+test "$(git config --file "$seeded" --get user.email)" = "fallback@example.test"
+
+# Never expand sandbox includes from the host or shadow an alternate identity.
+alternate="$tmp/alternate"
+mkdir -p "$alternate/include" "$alternate/conditional" "$alternate/xdg/.config/git" "$alternate/linked"
+chmod 0700 "$alternate" "$alternate"/*
+printf '[include]\n path = ./identity.gitconfig\n' > "$tmp/include.cfg"
+printf '[includeIf "gitdir:~/work/"]\n path = ./work.gitconfig\n' > "$tmp/conditional.cfg"
+cp "$tmp/include.cfg" "$alternate/include/.gitconfig"
+cp "$tmp/conditional.cfg" "$alternate/conditional/.gitconfig"
+cp "$host/xdg/git/config" "$alternate/include/identity.gitconfig"
+cp "$host/xdg/git/config" "$alternate/xdg/.config/git/config"
+ln -s "$tmp/outside" "$alternate/linked/.config"
+for mode in dry-run apply; do
+  seed_fixture "$alternate" "$mode" > "$tmp/alternate.out"
+  cmp "$tmp/include.cfg" "$alternate/include/.gitconfig"
+  cmp "$tmp/conditional.cfg" "$alternate/conditional/.gitconfig"
+  cmp "$host/xdg/git/config" "$alternate/xdg/.config/git/config"
+  test ! -e "$alternate/xdg/.gitconfig"
+  test ! -e "$alternate/linked/.gitconfig"
+  test -z "$(find "$alternate" -name .gitconfig.lock -print)"
+done
+
+# Duplicate keys ending in a blank value cause Git to reject the write.
+# Neither stream may expose the failed command or the host identity.
+mkdir -p "$tmp/duplicate/agent"
+chmod 0700 "$tmp/duplicate" "$tmp/duplicate/agent"
+duplicate="$tmp/duplicate/agent/.gitconfig"
+for key in name email; do
+  printf '[user]\n %s = custom\n %s =\n' "$key" "$key" > "$tmp/before.cfg"
+  cp "$tmp/before.cfg" "$duplicate"
+  if seed_fixture "$tmp/duplicate" > "$tmp/failed-write.out" 2>&1; then
+    echo "Expected duplicate user.$key to fail" >&2
+    exit 1
+  fi
+  grep -Fq "Failed to write user.$key" "$tmp/failed-write.out"
+  if grep -Eq 'Test Sandbox Owner|sandbox-owner@example.test|Traceback' "$tmp/failed-write.out"; then
+    echo "Git write diagnostics were not redacted" >&2
+    exit 1
+  fi
+  cmp "$tmp/before.cfg" "$duplicate"
+  test ! -e "$duplicate.lock"
+done
+
+# Respect Git's lock even when the target does not exist yet.
+race_root="$tmp/race-users"
+race_cfg="$race_root/user1/.gitconfig"
+mkdir -p "$race_root/user1" "$tmp/race-bin"
+chmod 0700 "$race_root" "$race_root/user1"
+printf 'other writer\n' > "$race_cfg.lock"
+if seed_fixture "$race_root" > "$tmp/locked.out" 2>&1; then
+  echo "Expected an existing Git lock to block seeding" >&2
+  exit 1
+fi
+test "$(cat "$race_cfg.lock")" = "other writer"
+test ! -e "$race_cfg"
+rm "$race_cfg.lock"
+seed_fixture "$race_root" > "$tmp/unlocked.out"
+test -s "$race_cfg"
+test ! -e "$race_cfg.lock"
+
+# Simulate a non-Git writer after the initial read, before installation.
+printf '[user]\n\tname = Concurrent Writer\n' > "$tmp/concurrent.cfg"
+cat > "$tmp/race-bin/git" <<'SH'
+#!/usr/bin/env bash
+set -eu
+case "${1-}:${2-}:${3-}" in
+  config:--file:*/staged.gitconfig)
+    base="$(dirname "$0")/.."
+    target="$base/race-users/user1/.gitconfig"
+    test -f "$target.lock"
+    cat "$base/concurrent.cfg" > "$target"
+    ;;
+esac
+PATH="${PATH#*:}" exec git "$@"
+SH
+chmod 0700 "$tmp/race-bin/git"
+for change in create edit; do
+  rm "$race_cfg"
+  if [ "$change" = edit ]; then
+    printf '[user]\n\tname = Original Writer\n' > "$race_cfg"
+  fi
+  if PATH="$tmp/race-bin:$PATH" seed_fixture "$race_root" > "$tmp/$change.out" 2>&1; then
+    echo "Expected concurrent $change to stop seeding" >&2
+    exit 1
+  fi
+  cmp "$tmp/concurrent.cfg" "$race_cfg"
+  test ! -e "$race_cfg.lock"
+done
