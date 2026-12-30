@@ -28,23 +28,120 @@ pub fn truncate(s: &str, max_len: usize) -> String {
     }
 }
 
+/// Maximum bytes read per captured stream from a temporary output file (64 MiB).
+/// Large enough for multi-megabyte JSON payloads piped into `TPF_PIPE='jq ...'`
+/// while still bounding memory against runaway child output.
+const MAX_CAPTURE_BYTES: u64 = 64 * 1024 * 1024;
+
 pub fn execute_command(cmd: &str, args: &[&str]) -> Result<(String, String, i32)> {
-    let child = Command::new(cmd)
+    execute_command_with_stdin(cmd, args, None)
+}
+
+pub fn execute_command_with_stdin(
+    cmd: &str,
+    args: &[&str],
+    stdin_data: Option<&[u8]>,
+) -> Result<(String, String, i32)> {
+    use std::io::Write;
+
+    // Prefer unlinked temporary files (`S_IFREG`) over kernel pipes (`S_IFIFO`).
+    // `isatty` remains false, while runtimes such as Node.js (`hoplon`, `eslint`,
+    // `vitest`, `node -e`) use synchronous file writes instead of non-blocking
+    // 64 KiB pipe writes that drop trailing bytes on `process.exit(0)`.
+    if let (Ok(mut out_file), Ok(mut err_file)) = (tempfile::tempfile(), tempfile::tempfile()) {
+        if let (Ok(out_child), Ok(err_child)) = (out_file.try_clone(), err_file.try_clone()) {
+            let stdin_cfg = if stdin_data.is_some() {
+                std::process::Stdio::piped()
+            } else {
+                std::process::Stdio::inherit()
+            };
+            let mut child = Command::new(cmd)
+                .args(args)
+                .stdin(stdin_cfg)
+                .stdout(std::process::Stdio::from(out_child))
+                .stderr(std::process::Stdio::from(err_child))
+                .spawn()
+                .with_context(|| format!("Failed to execute: {} {:?}", cmd, args))?;
+
+            let status = if let Some(bytes) = stdin_data {
+                let child_stdin = child.stdin.take();
+                std::thread::scope(|s| {
+                    if let Some(mut stdin) = child_stdin {
+                        s.spawn(move || {
+                            let _ = stdin.write_all(bytes);
+                        });
+                    }
+                    child.wait()
+                })
+                .with_context(|| format!("Failed to wait on: {} {:?}", cmd, args))?
+            } else {
+                child
+                    .wait()
+                    .with_context(|| format!("Failed to wait on: {} {:?}", cmd, args))?
+            };
+
+            let stdout = read_captured_file(&mut out_file)
+                .with_context(|| format!("Failed to read captured stdout: {} {:?}", cmd, args))?;
+            let stderr = read_captured_file(&mut err_file)
+                .with_context(|| format!("Failed to read captured stderr: {} {:?}", cmd, args))?;
+            let code = status.code().unwrap_or(-1);
+            return Ok((stdout, stderr, code));
+        }
+    }
+
+    // Fallback when temporary file creation is blocked (e.g. strict zero-write sandbox).
+    let stdin_cfg = if stdin_data.is_some() {
+        std::process::Stdio::piped()
+    } else {
+        std::process::Stdio::inherit()
+    };
+    let mut child = Command::new(cmd)
         .args(args)
-        .stdin(std::process::Stdio::inherit())
+        .stdin(stdin_cfg)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .with_context(|| format!("Failed to execute: {} {:?}", cmd, args))?;
-    let output = child
-        .wait_with_output()
-        .with_context(|| format!("Failed to wait on: {} {:?}", cmd, args))?;
+
+    let output = if let Some(bytes) = stdin_data {
+        let child_stdin = child.stdin.take();
+        std::thread::scope(|s| {
+            if let Some(mut stdin) = child_stdin {
+                s.spawn(move || {
+                    let _ = stdin.write_all(bytes);
+                });
+            }
+            child.wait_with_output()
+        })
+        .with_context(|| format!("Failed to wait on: {} {:?}", cmd, args))?
+    } else {
+        child
+            .wait_with_output()
+            .with_context(|| format!("Failed to wait on: {} {:?}", cmd, args))?
+    };
 
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let code = output.status.code().unwrap_or(-1);
 
     Ok((stdout, stderr, code))
+}
+
+fn read_captured_file(file: &mut std::fs::File) -> Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    file.seek(SeekFrom::Start(0))?;
+    let mut buf = Vec::new();
+    file.take(MAX_CAPTURE_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() > MAX_CAPTURE_BYTES as usize {
+        buf.truncate(MAX_CAPTURE_BYTES as usize);
+        if let Err(err) = std::str::from_utf8(&buf) {
+            if err.error_len().is_none() {
+                buf.truncate(err.valid_up_to());
+            }
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// Estimate token count using the industry-standard heuristic: 1 token ~ 4 characters.

@@ -64,40 +64,86 @@ struct SessionState {
     reads: HashMap<String, SessionReadState>,
 }
 
-pub struct ArtifactStore {
+#[derive(Debug, Clone)]
+struct ArtifactDirs {
     meta_dir: PathBuf,
     content_dir: PathBuf,
     session_dir: PathBuf,
 }
 
-impl ArtifactStore {
-    pub fn open() -> Option<Self> {
-        let base_dir = artifact_base_dir()?;
-        let meta_dir = base_dir.join("meta");
-        let content_dir = base_dir.join("content");
-        let session_dir = base_dir.join("sessions");
+impl ArtifactDirs {
+    fn from_base(base_dir: &std::path::Path) -> Self {
+        Self {
+            meta_dir: base_dir.join("meta"),
+            content_dir: base_dir.join("content"),
+            session_dir: base_dir.join("sessions"),
+        }
+    }
 
-        std::fs::create_dir_all(&meta_dir).ok()?;
-        std::fs::create_dir_all(&content_dir).ok()?;
-        std::fs::create_dir_all(&session_dir).ok()?;
+    fn ensure(base_dir: &std::path::Path) -> std::io::Result<Self> {
+        let dirs = Self::from_base(base_dir);
+        #[cfg(unix)]
+        let parent_existed = base_dir.parent().map(|p| p.exists()).unwrap_or(true);
+        #[cfg(unix)]
+        let base_existed = base_dir.exists();
+        #[cfg(unix)]
+        let meta_existed = dirs.meta_dir.exists();
+        #[cfg(unix)]
+        let content_existed = dirs.content_dir.exists();
+        #[cfg(unix)]
+        let session_existed = dirs.session_dir.exists();
+
+        #[cfg(unix)]
+        if let Some(parent) = base_dir.parent() {
+            let _ = std::fs::create_dir_all(parent);
+            if !parent_existed {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        std::fs::create_dir_all(&dirs.meta_dir)?;
+        std::fs::create_dir_all(&dirs.content_dir)?;
+        std::fs::create_dir_all(&dirs.session_dir)?;
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&base_dir, std::fs::Permissions::from_mode(0o700));
-            let _ = std::fs::set_permissions(&meta_dir, std::fs::Permissions::from_mode(0o700));
-            let _ = std::fs::set_permissions(&content_dir, std::fs::Permissions::from_mode(0o700));
-            let _ = std::fs::set_permissions(&session_dir, std::fs::Permissions::from_mode(0o700));
+            if !base_existed {
+                let _ = std::fs::set_permissions(base_dir, std::fs::Permissions::from_mode(0o700));
+            }
+            if !meta_existed {
+                let _ = std::fs::set_permissions(
+                    &dirs.meta_dir,
+                    std::fs::Permissions::from_mode(0o700),
+                );
+            }
+            if !content_existed {
+                let _ = std::fs::set_permissions(
+                    &dirs.content_dir,
+                    std::fs::Permissions::from_mode(0o700),
+                );
+            }
+            if !session_existed {
+                let _ = std::fs::set_permissions(
+                    &dirs.session_dir,
+                    std::fs::Permissions::from_mode(0o700),
+                );
+            }
         }
 
-        Some(Self {
-            meta_dir,
-            content_dir,
-            session_dir,
-        })
+        Ok(dirs)
     }
 
-    pub fn store_text(&self, request: StoreRequest<'_>) -> Result<ArtifactMeta> {
+    fn ensure_sandbox(base_dir: &std::path::Path) -> std::io::Result<Self> {
+        let dirs = Self::from_base(base_dir);
+        crate::config::ensure_private_sandbox_dir(&dirs.meta_dir)?;
+        crate::config::ensure_private_sandbox_dir(&dirs.content_dir)?;
+        crate::config::ensure_private_sandbox_dir(&dirs.session_dir)?;
+        Ok(dirs)
+    }
+
+    fn store_text(&self, request: &StoreRequest<'_>) -> Result<ArtifactMeta> {
         let content_hash = request
             .content_hash
             .map(|value| value.to_string())
@@ -155,8 +201,7 @@ impl ArtifactStore {
         Ok(meta)
     }
 
-    pub fn load(&self, handle: &str) -> Result<StoredArtifact> {
-        let handle = validate_handle(handle)?;
+    fn load_validated(&self, handle: &str) -> Result<StoredArtifact> {
         let meta_path = self.meta_dir.join(format!("{}.json", handle));
         let meta_content = std::fs::read_to_string(&meta_path)
             .with_context(|| format!("Artifact not found: {}", handle))?;
@@ -179,13 +224,13 @@ impl ArtifactStore {
         Ok(StoredArtifact { meta, content })
     }
 
-    pub fn latest_read(&self, session_id: &str, read_key: &str) -> Option<SessionReadState> {
+    fn latest_read(&self, session_id: &str, read_key: &str) -> Option<SessionReadState> {
         let state_path = self.session_state_path(session_id);
         let state = load_session_state(&state_path).ok()?;
         state.reads.get(read_key).cloned()
     }
 
-    pub fn update_read_state(
+    fn update_read_state(
         &self,
         session_id: &str,
         read_key: &str,
@@ -222,9 +267,142 @@ impl ArtifactStore {
             .with_context(|| format!("Failed to update session state: {}", state_path.display()))?;
         Ok(())
     }
+
     fn session_state_path(&self, session_id: &str) -> PathBuf {
         self.session_dir
             .join(format!("{}.json", sanitize_session_id(session_id)))
+    }
+}
+
+pub struct ArtifactStore {
+    primary: ArtifactDirs,
+    primary_writable: bool,
+    fallback_base: Option<PathBuf>,
+}
+
+impl ArtifactStore {
+    pub fn open() -> Option<Self> {
+        let explicit_dir = crate::config::non_empty_env("TPF_ARTIFACT_DIR");
+        let base_dir = artifact_base_dir()?;
+        let fallback_base = if explicit_dir.is_none() {
+            Some(crate::config::sandbox_fallback_data_dir().join("artifacts"))
+                .filter(|fb| fb != &base_dir)
+        } else {
+            None
+        };
+
+        match ArtifactDirs::ensure(&base_dir) {
+            Ok(primary) => Some(Self {
+                primary,
+                primary_writable: true,
+                fallback_base,
+            }),
+            Err(err) if crate::config::is_io_permission_error(&err) => {
+                let fb = fallback_base?;
+                ArtifactDirs::ensure_sandbox(&fb).ok()?;
+                Some(Self {
+                    primary: ArtifactDirs::from_base(&base_dir),
+                    primary_writable: false,
+                    fallback_base: Some(fb),
+                })
+            }
+            Err(_) => None,
+        }
+    }
+
+    fn fallback_dirs_for_write(&self) -> Result<Option<ArtifactDirs>> {
+        let Some(ref fb_base) = self.fallback_base else {
+            return Ok(None);
+        };
+        let dirs = ArtifactDirs::ensure_sandbox(fb_base).with_context(|| {
+            format!(
+                "Failed to initialize sandbox fallback artifact dir: {}",
+                fb_base.display()
+            )
+        })?;
+        Ok(Some(dirs))
+    }
+
+    fn fallback_dirs_for_read(&self) -> Option<ArtifactDirs> {
+        let fb_base = self.fallback_base.as_ref()?;
+        if !fb_base.exists() {
+            return None;
+        }
+        crate::config::ensure_private_sandbox_dir(fb_base).ok()?;
+        Some(ArtifactDirs::from_base(fb_base))
+    }
+
+    pub fn store_text(&self, request: StoreRequest<'_>) -> Result<ArtifactMeta> {
+        if !self.primary_writable {
+            let fb_dirs = self
+                .fallback_dirs_for_write()?
+                .context("Primary artifact store is read-only and no fallback is available")?;
+            return fb_dirs.store_text(&request);
+        }
+
+        match self.primary.store_text(&request) {
+            Ok(meta) => Ok(meta),
+            Err(err) if crate::config::is_storage_permission_error(&err) => {
+                match self.fallback_dirs_for_write()? {
+                    Some(fb_dirs) => fb_dirs.store_text(&request),
+                    None => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn load(&self, handle: &str) -> Result<StoredArtifact> {
+        let handle = validate_handle(handle)?;
+        match self.primary.load_validated(handle) {
+            Ok(artifact) => Ok(artifact),
+            Err(primary_err) => {
+                if let Some(fb_dirs) = self.fallback_dirs_for_read() {
+                    if fb_dirs.meta_dir.join(format!("{}.json", handle)).is_file() {
+                        return fb_dirs.load_validated(handle);
+                    }
+                }
+                Err(primary_err)
+            }
+        }
+    }
+
+    pub fn latest_read(&self, session_id: &str, read_key: &str) -> Option<SessionReadState> {
+        self.primary.latest_read(session_id, read_key).or_else(|| {
+            let fb_dirs = self.fallback_dirs_for_read()?;
+            fb_dirs.latest_read(session_id, read_key)
+        })
+    }
+
+    pub fn update_read_state(
+        &self,
+        session_id: &str,
+        read_key: &str,
+        handle: &str,
+        content_hash: &str,
+    ) -> Result<()> {
+        if !self.primary_writable {
+            let fb_dirs = self
+                .fallback_dirs_for_write()?
+                .context("Primary session store is read-only and no fallback is available")?;
+            return fb_dirs.update_read_state(session_id, read_key, handle, content_hash);
+        }
+
+        match self
+            .primary
+            .update_read_state(session_id, read_key, handle, content_hash)
+        {
+            Ok(()) => Ok(()),
+            Err(err) if crate::config::is_storage_permission_error(&err) => {
+                match self.fallback_dirs_for_write()? {
+                    Some(fb_dirs) => {
+                        fb_dirs.update_read_state(session_id, read_key, handle, content_hash)
+                    }
+                    None => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
